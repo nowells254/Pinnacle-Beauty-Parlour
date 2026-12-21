@@ -5,7 +5,9 @@ const compression = require('compression');
 const rateLimit = require('express-rate-limit');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
-const { Pool } = require('pg');
+const { Pool, types } = require('pg');
+// Keep DATE columns as plain 'YYYY-MM-DD' text so they never shift or print oddly
+types.setTypeParser(1082, v => v);
 const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
@@ -68,14 +70,22 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    if (/^(image|video)\//.test(file.mimetype)) cb(null, true);
+    if (/^(image|video)\//.test(file.mimetype) && !/svg/i.test(file.mimetype)) cb(null, true);
     else cb(new Error('Only photos and videos are allowed'));
   }
 });
-app.use(express.static(path.join(__dirname, 'public'), { maxAge: isProd ? '1h' : 0, etag: true }));
+app.use(express.static(path.join(__dirname, 'public'), {
+  etag: true,
+  setHeaders: (res, file) => {
+    res.setHeader('Cache-Control', /\.(png|svg|ico)$/.test(file) ? 'public, max-age=3600' : 'no-cache');
+  }
+}));
 
-function signToken(payload) {
-  const body = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + 8 * 60 * 60 * 1000 })).toString('base64url');
+// Clients stay signed in for a year, renewed on every visit. Owner and staff: 7 days, because they see everyone's details.
+const DAY = 24 * 60 * 60 * 1000;
+function sessionMs(role) { return role === 'client' ? 365 * DAY : 7 * DAY; }
+function signToken(payload, ms) {
+  const body = Buffer.from(JSON.stringify({ ...payload, iat: Date.now(), exp: Date.now() + ms })).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   return body + '.' + sig;
 }
@@ -92,10 +102,11 @@ function verifyToken(token) {
     return data.exp > Date.now() ? data : null;
   } catch { return null; }
 }
-function setAuthCookie(res, token) {
-  res.cookie('pinnacle_session', token, {
+function setAuthCookie(res, user) {
+  const ms = sessionMs(user.role);
+  res.cookie('pinnacle_session', signToken({ id: user.id }, ms), {
     httpOnly: true, secure: isProd, sameSite: 'strict',
-    maxAge: 8 * 60 * 60 * 1000, path: '/'
+    maxAge: ms, path: '/'
   });
 }
 function clearAuthCookie(res) {
@@ -109,23 +120,105 @@ function getCookie(req, name) {
   }
   return '';
 }
+// Always read the account from the database, so a removed admin or a changed password takes effect immediately
+async function currentUser(req) {
+  const t = verifyToken(getCookie(req, 'pinnacle_session'));
+  if (!t || !t.id) return null;
+  const r = await pool.query('SELECT id,email,phone,full_name,role,avatar_url,password_changed_at FROM users WHERE id=$1', [t.id]);
+  if (!r.rowCount) return null;
+  const u = r.rows[0];
+  const issued = t.iat || t.exp - 8 * 60 * 60 * 1000;
+  if (u.password_changed_at && issued < new Date(u.password_changed_at).getTime()) return null;
+  return { id: u.id, email: u.email, phone: u.phone, role: u.role, fullName: u.full_name, avatarUrl: u.avatar_url };
+}
 function requireAuth(req, res, next) {
-  const user = verifyToken(getCookie(req, 'pinnacle_session'));
-  if (!user || !user.id) return res.status(401).json({ error: 'Please sign in.' });
-  req.user = user;
-  next();
+  currentUser(req).then(user => {
+    if (!user) return res.status(401).json({ error: 'Please sign in.' });
+    req.user = user;
+    next();
+  }).catch(next);
 }
 function optionalAuth(req, res, next) {
-  const user = verifyToken(getCookie(req, 'pinnacle_session'));
-  if (user && user.id) req.user = user;
-  next();
+  currentUser(req).then(user => { if (user) req.user = user; next(); }).catch(next);
 }
 function requireAdmin(req, res, next) {
-  const user = verifyToken(getCookie(req, 'pinnacle_session'));
-  if (!user || user.role !== 'admin') return res.status(401).json({ error: 'Please sign in as the salon owner.' });
-  req.admin = user;
-  req.user = user;
-  next();
+  currentUser(req).then(user => {
+    if (!user || user.role !== 'admin') return res.status(401).json({ error: 'Please sign in as the salon owner.' });
+    req.admin = user;
+    req.user = user;
+    next();
+  }).catch(next);
+}
+function niceDate(d) {
+  return new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${String(d).slice(0, 10)}T00:00:00Z`));
+}
+function localStamp(d) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: salon.timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(d)).map(x => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+}
+// 07XXXXXXXX / 01XXXXXXXX -> 2547XXXXXXXX / 2541XXXXXXXX
+function waNumber(phone) {
+  const n = String(phone || '').replace(/\D/g, '');
+  return /^0[17]\d{8}$/.test(n) ? '254' + n.slice(1) : n;
+}
+// One form for every way of typing the same number, so 0712..., +254712... and 712... are one account
+function normPhone(phone) {
+  let n = String(phone || '').replace(/\D/g, '').replace(/^00/, '');
+  if (/^2540[17]\d{8}$/.test(n)) n = '254' + n.slice(4);
+  if (/^0[17]\d{8}$/.test(n)) n = '254' + n.slice(1);
+  if (/^[17]\d{8}$/.test(n)) n = '254' + n;
+  return /^[1-9]\d{8,14}$/.test(n) ? n : null;
+}
+async function findUser(login) {
+  const v = cleanText(login, 200).toLowerCase();
+  if (!v) return null;
+  const r = v.includes('@')
+    ? await pool.query('SELECT * FROM users WHERE email=$1', [v])
+    : await pool.query('SELECT * FROM users WHERE phone_norm=$1', [normPhone(v)]);
+  return r.rows[0] || null;
+}
+// Recovery codes are stored encrypted, so the person can see their own again but the database alone does not reveal them
+const CODE_KEY = crypto.createHash('sha256').update('recovery:' + SESSION_SECRET).digest();
+function makeRecoveryCode() {
+  let c = '';
+  for (let i = 0; i < 10; i++) c += RESET_CHARS[crypto.randomInt(RESET_CHARS.length)];
+  return c.slice(0, 5) + '-' + c.slice(5);
+}
+function encryptCode(code) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', CODE_KEY, iv);
+  const body = Buffer.concat([c.update(code, 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), body]).toString('base64');
+}
+function decryptCode(enc) {
+  try {
+    const b = Buffer.from(enc, 'base64');
+    const d = crypto.createDecipheriv('aes-256-gcm', CODE_KEY, b.subarray(0, 12));
+    d.setAuthTag(b.subarray(12, 28));
+    return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
+  } catch { return ''; }
+}
+function sameCode(stored, typed) {
+  const x = Buffer.from(String(stored || '').replace(/[^A-Z0-9]/g, ''));
+  const y = Buffer.from(typed);
+  return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+async function ensureRecoveryCode(id) {
+  const r = await pool.query('SELECT recovery_enc FROM users WHERE id=$1', [id]);
+  const have = decryptCode(r.rows[0]?.recovery_enc);
+  if (have) return have;
+  const code = makeRecoveryCode();
+  await pool.query('UPDATE users SET recovery_enc=$1 WHERE id=$2', [encryptCode(code), id]);
+  return code;
+}
+const RESET_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function makeResetCode() {
+  let c = '';
+  for (let i = 0; i < 8; i++) c += RESET_CHARS[crypto.randomInt(RESET_CHARS.length)];
+  return c;
+}
+function hashResetCode(code) {
+  return crypto.createHash('sha256').update(String(code).toUpperCase().replace(/[^A-Z0-9]/g, '')).digest('hex');
 }
 function cleanText(v, max = 200) {
   return typeof v === 'string' ? v.trim().slice(0, max) : '';
@@ -307,7 +400,7 @@ async function initDb() {
       booking_id TEXT REFERENCES bookings(id) ON DELETE SET NULL,
       from_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
       to_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-      sender_role TEXT NOT NULL CHECK(sender_role IN ('client','admin')),
+      sender_role TEXT NOT NULL CHECK(sender_role IN ('client','admin','staff')),
       body TEXT NOT NULL,
       read BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -363,7 +456,22 @@ async function initDb() {
     )`);
   await pool.query(`CREATE INDEX IF NOT EXISTS reviews_approved_idx ON reviews(approved, created_at DESC)`);
 
-  // staff = users with role admin; allow promoting clients via admin endpoint
+  try {
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS reviews_one_per_booking ON reviews(booking_id) WHERE booking_id IS NOT NULL`);
+  } catch (e) { console.warn('review index:', e.message); }
+  await pool.query(`ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_sender_role_check`);
+  await pool.query(`ALTER TABLE messages ADD CONSTRAINT messages_sender_role_check CHECK (sender_role IN ('client','admin','staff'))`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ`);
+  // Accounts by phone number (email optional) and recovery codes
+  await pool.query(`ALTER TABLE users ALTER COLUMN email DROP NOT NULL`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_norm TEXT`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_enc TEXT`);
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS users_phone_norm_idx ON users(phone_norm)`);
+  const noNorm = await pool.query(`SELECT id, phone FROM users WHERE phone_norm IS NULL AND phone <> '' ORDER BY created_at`);
+  for (const u of noNorm.rows) {
+    const n = normPhone(u.phone);
+    if (n) await pool.query('UPDATE users SET phone_norm=$1 WHERE id=$2 AND NOT EXISTS (SELECT 1 FROM users WHERE phone_norm=$1)', [n, u.id]);
+  }
 
 
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT NOT NULL DEFAULT ''`);
@@ -420,14 +528,39 @@ async function initDb() {
     );
     console.log('Default admin user created:', adminEmail);
   }
+
+  // Emergency owner reset: set OWNER_RESET_PASSWORD in Render, deploy, log in, then remove it.
+  const ownerReset = process.env.OWNER_RESET_PASSWORD || '';
+  if (ownerReset) {
+    if (ownerReset.length < 12) {
+      console.warn('OWNER_RESET_PASSWORD ignored: use at least 12 characters.');
+    } else {
+      const marker = crypto.createHmac('sha256', SESSION_SECRET).update(ownerReset).digest('hex');
+      const seen = await pool.query("SELECT 1 FROM salon_settings WHERE key='owner_reset_marker' AND value=$1", [marker]);
+      const owner = await pool.query("SELECT id,email FROM users WHERE role='admin' ORDER BY (email=$1) DESC, created_at LIMIT 1", [adminEmail]);
+      if (!seen.rowCount && owner.rowCount) {
+        const hash = await bcrypt.hash(ownerReset, 12);
+        await pool.query('UPDATE users SET password_hash=$1, password_changed_at=$2, updated_at=NOW() WHERE id=$3', [hash, new Date(), owner.rows[0].id]);
+        await pool.query("INSERT INTO salon_settings(key,value) VALUES('owner_reset_marker',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()", [marker]);
+        console.log('Owner password was reset from OWNER_RESET_PASSWORD. Remove that variable now.');
+      }
+    }
+  }
 }
 
-const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many attempts. Wait 15 minutes.' } });
-const bookingLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 12, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many booking requests. Please wait a little.' } });
-const signupLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 8, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many sign-up attempts. Try again later.' } });
+// Many phones share one internet address (mobile networks, salon Wi-Fi), so limits are per account as well as per address
+const loginKey = req => {
+  const v = cleanText(req.body?.login || req.body?.email, 200).toLowerCase();
+  return req.ip + '|' + (v.includes('@') ? v : normPhone(v) || v);
+};
+const loginIpLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 100, skipSuccessfulRequests: true, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many attempts. Wait 15 minutes.' } });
+const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, keyGenerator: loginKey, skipSuccessfulRequests: true, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many attempts. Wait 15 minutes.' } });
+const bookingLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 12, keyGenerator: req => req.user.id, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many booking requests. Please wait a little.' } });
+const forgotLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many attempts. Wait 15 minutes.' } });
+const signupLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 40, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many sign-up attempts. Try again later.' } });
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '3.0' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '3.3' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
@@ -460,42 +593,55 @@ app.get('/api/settings', asyncRoute(async (req, res) => {
   res.json(Object.fromEntries(r.rows.map(x => [x.key, x.value])));
 }));
 
-app.get('/api/me', (req, res) => {
-  const u = verifyToken(getCookie(req, 'pinnacle_session'));
+app.get('/api/me', optionalAuth, (req, res) => {
+  const u = req.user;
   if (!u) return res.json({ authenticated: false });
-  res.json({ authenticated: true, id: u.id, email: u.email, role: u.role, fullName: u.fullName || '' });
+  setAuthCookie(res, u); // every visit renews the sign-in
+  res.json({ authenticated: true, id: u.id, email: u.email, phone: u.phone, role: u.role, fullName: u.fullName || '', avatarUrl: u.avatarUrl || '' });
 });
 
 app.post('/api/auth/signup', signupLimiter, asyncRoute(async (req, res) => {
-  const email = cleanText(req.body.email, 200).toLowerCase();
+  const email = cleanText(req.body.email, 200).toLowerCase() || null;
   const password = typeof req.body.password === 'string' ? req.body.password : '';
   const fullName = cleanText(req.body.fullName || req.body.name, 100);
   const phone = cleanText(req.body.phone, 30).replace(/[\s()-]/g, '');
-  if (!validEmail(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
-  if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  const phoneNorm = normPhone(phone);
   if (fullName.length < 2) return res.status(400).json({ error: 'Enter your full name.' });
-  const exists = await pool.query('SELECT id FROM users WHERE email=$1', [email]);
-  if (exists.rowCount) return res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+  if (!phoneNorm) return res.status(400).json({ error: 'Enter a valid phone number, for example 0712345678.' });
+  if (email && !validEmail(email)) return res.status(400).json({ error: 'That email is not valid. You can also leave it empty.' });
+  if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  const exists = await pool.query('SELECT 1 FROM users WHERE phone_norm=$1 OR ($2::text IS NOT NULL AND email=$2)', [phoneNorm, email]);
+  if (exists.rowCount) return res.status(409).json({ error: 'You already have an account with this phone number or email. Please log in, or tap Forgot password.' });
   const hash = await bcrypt.hash(password, 12);
   const id = makeId('CLT');
-  await pool.query('INSERT INTO users(id,email,password_hash,full_name,phone,role) VALUES($1,$2,$3,$4,$5,$6)', [id, email, hash, fullName, phone, 'client']);
-  const token = signToken({ id, email, role: 'client', fullName });
-  setAuthCookie(res, token);
-  res.status(201).json({ ok: true, id, email, role: 'client', fullName });
+  const recoveryCode = makeRecoveryCode();
+  const ins = await pool.query(
+    'INSERT INTO users(id,email,password_hash,full_name,phone,phone_norm,recovery_enc,role) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id',
+    [id, email, hash, fullName, phone, phoneNorm, encryptCode(recoveryCode), 'client']);
+  if (!ins.rowCount) return res.status(409).json({ error: 'You already have an account. Please log in.' });
+  setAuthCookie(res, { id, role: 'client' });
+  res.status(201).json({ ok: true, id, email, phone, role: 'client', fullName, recoveryCode });
 }));
 
-app.post('/api/auth/login', loginLimiter, asyncRoute(async (req, res) => {
-  const email = cleanText(req.body.email, 200).toLowerCase();
+app.post('/api/auth/login', loginIpLimiter, loginLimiter, asyncRoute(async (req, res) => {
   const password = typeof req.body.password === 'string' ? req.body.password : '';
-  if (!validEmail(email) || !password) return res.status(400).json({ error: 'Email and password are required.' });
-  const r = await pool.query('SELECT id,email,password_hash,full_name,role,phone FROM users WHERE email=$1', [email]);
-  if (!r.rowCount) return res.status(401).json({ error: 'Email or password is incorrect.' });
-  const user = r.rows[0];
-  const match = await bcrypt.compare(password, user.password_hash);
-  if (!match) return res.status(401).json({ error: 'Email or password is incorrect.' });
-  const token = signToken({ id: user.id, email: user.email, role: user.role, fullName: user.full_name });
-  setAuthCookie(res, token);
+  const user = await findUser(req.body.login || req.body.email);
+  if (!password) return res.status(400).json({ error: 'Enter your phone number or email, and your password.' });
+  if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+    return res.status(401).json({ error: 'Phone number, email or password is incorrect.', wrongLogin: true });
+  }
+  setAuthCookie(res, user);
   res.json({ ok: true, id: user.id, email: user.email, role: user.role, fullName: user.full_name, phone: user.phone });
+}));
+
+// Shows the signed-in person their own recovery code (made now if the account is older)
+app.get('/api/recovery-code', requireAuth, asyncRoute(async (req, res) => {
+  res.json({ recoveryCode: await ensureRecoveryCode(req.user.id) });
+}));
+app.post('/api/recovery-code/new', requireAuth, asyncRoute(async (req, res) => {
+  const code = makeRecoveryCode();
+  await pool.query('UPDATE users SET recovery_enc=$1, updated_at=NOW() WHERE id=$2', [encryptCode(code), req.user.id]);
+  res.json({ recoveryCode: code });
 }));
 
 app.post('/api/auth/logout', (req, res) => {
@@ -503,26 +649,59 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/auth/forgot-password', loginLimiter, asyncRoute(async (req, res) => {
-  const email = cleanText(req.body.email, 200).toLowerCase();
-  if (!validEmail(email)) return res.status(400).json({ error: 'Enter a valid email.' });
-  const r = await pool.query('SELECT id FROM users WHERE email=$1', [email]);
-  if (!r.rowCount) return res.json({ ok: true, message: 'If that email exists, a reset link has been prepared.' });
-  const token = crypto.randomBytes(32).toString('hex');
-  const expires = new Date(Date.now() + 60 * 60 * 1000);
-  await pool.query('UPDATE users SET reset_token=$1, reset_expires=$2, updated_at=NOW() WHERE id=$3', [token, expires, r.rows[0].id]);
-  res.json({ ok: true, message: 'Password reset token generated. In production this would be emailed.', resetToken: isProd ? undefined : token });
+// Tells the salon inside the app. The owner checks who is asking, then gives them a one-time code.
+app.post('/api/auth/forgot-password', forgotLimiter, asyncRoute(async (req, res) => {
+  if (!cleanText(req.body.login || req.body.email, 200)) return res.status(400).json({ error: 'Enter your phone number or email.' });
+  const u = await findUser(req.body.login || req.body.email);
+  if (u && u.role !== 'admin') {
+    const body = 'PASSWORD HELP: I forgot my password. Please contact me to confirm it is me, then give me a reset code.';
+    const recent = await pool.query("SELECT 1 FROM messages WHERE from_user_id=$1 AND body=$2 AND created_at > NOW() - INTERVAL '30 minutes' LIMIT 1", [u.id, body]);
+    const admin = await pool.query("SELECT id FROM users WHERE role='admin' ORDER BY created_at LIMIT 1");
+    if (!recent.rowCount && admin.rowCount) {
+      await pool.query('INSERT INTO messages(id,from_user_id,to_user_id,sender_role,body) VALUES($1,$2,$3,$4,$5)', [makeId('MSG'), u.id, admin.rows[0].id, u.role, body]);
+    }
+  }
+  const wa = (await pool.query("SELECT value FROM salon_settings WHERE key='whatsapp'")).rows[0]?.value || salon.whatsapp;
+  res.json({
+    ok: true,
+    message: 'If you have an account, the salon has been told. They will give you a reset code.',
+    whatsapp: wa ? `https://wa.me/${waNumber(wa)}?text=${encodeURIComponent('Hello, I forgot my password for the salon app. Please help me with a reset code.')}` : null
+  });
 }));
 
-app.post('/api/auth/reset-password', loginLimiter, asyncRoute(async (req, res) => {
-  const token = cleanText(req.body.token, 100);
+// Accepts the person's own recovery code, or a one-time code from the salon owner
+app.post('/api/auth/reset-password', loginIpLimiter, loginLimiter, asyncRoute(async (req, res) => {
+  const code = cleanText(req.body.code, 40).toUpperCase().replace(/[^A-Z0-9]/g, '');
   const password = typeof req.body.password === 'string' ? req.body.password : '';
-  if (!token || password.length < 8) return res.status(400).json({ error: 'Valid token and new password (8+ characters) required.' });
-  const r = await pool.query('SELECT id FROM users WHERE reset_token=$1 AND reset_expires > NOW()', [token]);
-  if (!r.rowCount) return res.status(400).json({ error: 'Invalid or expired reset token.' });
+  if (!code) return res.status(400).json({ error: 'Enter your phone number or email, and your code.' });
+  if (password.length < 8) return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+  const user = await findUser(req.body.login || req.body.email);
+  const own = user && sameCode(decryptCode(user.recovery_enc), code);
+  const fromOwner = user && !own && user.reset_token && new Date(user.reset_expires) > new Date() && user.reset_token === hashResetCode(code);
+  if (!own && !fromOwner) return res.status(400).json({ error: 'That code does not match. Check the code and your phone number, or ask the salon for a new code.' });
   const hash = await bcrypt.hash(password, 12);
-  await pool.query('UPDATE users SET password_hash=$1, reset_token=NULL, reset_expires=NULL, updated_at=NOW() WHERE id=$2', [hash, r.rows[0].id]);
-  res.json({ ok: true, message: 'Password updated. You can now sign in.' });
+  await pool.query(
+    'UPDATE users SET password_hash=$1, password_changed_at=$2, reset_token=NULL, reset_expires=NULL, updated_at=NOW() WHERE id=$3',
+    [hash, new Date(), user.id]);
+  let recoveryCode;
+  if (fromOwner) { // the old recovery code may be lost, so replace it
+    recoveryCode = makeRecoveryCode();
+    await pool.query('UPDATE users SET recovery_enc=$1 WHERE id=$2', [encryptCode(recoveryCode), user.id]);
+  } else recoveryCode = await ensureRecoveryCode(user.id);
+  setAuthCookie(res, user);
+  res.json({ ok: true, id: user.id, email: user.email, role: user.role, fullName: user.full_name, phone: user.phone, recoveryCode, newCode: !!fromOwner });
+}));
+
+app.post('/api/admin/users/:id/reset-code', requireAdmin, asyncRoute(async (req, res) => {
+  const id = cleanText(req.params.id, 30);
+  if (id === req.user.id) return res.status(400).json({ error: 'Change your own password in Profile.' });
+  const code = makeResetCode();
+  const r = await pool.query(
+    "UPDATE users SET reset_token=$1, reset_expires=NOW() + INTERVAL '2 hours', updated_at=NOW() WHERE id=$2 RETURNING full_name, email, phone",
+    [hashResetCode(code), id]
+  );
+  if (!r.rowCount) return res.status(404).json({ error: 'Account not found.' });
+  res.json({ code: code.slice(0, 4) + '-' + code.slice(4), name: r.rows[0].full_name, email: r.rows[0].email, phone: r.rows[0].phone, hours: 2 });
 }));
 
 app.get('/api/profile', requireAuth, asyncRoute(async (req, res) => {
@@ -534,11 +713,23 @@ app.get('/api/profile', requireAuth, asyncRoute(async (req, res) => {
 app.patch('/api/profile', requireAuth, asyncRoute(async (req, res) => {
   const fullName = req.body.fullName !== undefined ? cleanText(req.body.fullName, 100) : undefined;
   const phone = req.body.phone !== undefined ? cleanText(req.body.phone, 30).replace(/[\s()-]/g, '') : undefined;
-  const email = req.body.email !== undefined ? cleanText(req.body.email, 200).toLowerCase() : undefined;
+  const email = req.body.email !== undefined ? (cleanText(req.body.email, 200).toLowerCase() || null) : undefined;
   const currentPassword = typeof req.body.currentPassword === 'string' ? req.body.currentPassword : '';
   const newPassword = typeof req.body.newPassword === 'string' ? req.body.newPassword : '';
   if (email && !validEmail(email)) return res.status(400).json({ error: 'Invalid email.' });
   if (fullName !== undefined && fullName.length < 2) return res.status(400).json({ error: 'Name too short.' });
+  const phoneNorm = phone ? normPhone(phone) : null;
+  if (phone && !phoneNorm) return res.status(400).json({ error: 'Enter a valid phone number.' });
+  if (phone !== undefined || email !== undefined) {
+    const finalEmail = email !== undefined ? email : req.user.email;
+    const finalPhone = phone !== undefined ? phone : req.user.phone;
+    if (!finalEmail && !finalPhone) return res.status(400).json({ error: 'Keep a phone number or an email, so you can log in.' });
+    if (req.user.role === 'client' && phone !== undefined && !phone && req.user.phone) return res.status(400).json({ error: 'Your phone number is needed for bookings.' });
+  }
+  if (phoneNorm) {
+    const clash = await pool.query('SELECT 1 FROM users WHERE phone_norm=$1 AND id<>$2', [phoneNorm, req.user.id]);
+    if (clash.rowCount) return res.status(409).json({ error: 'That phone number belongs to another account.' });
+  }
   if (email) {
     const clash = await pool.query('SELECT id FROM users WHERE email=$1 AND id<>$2', [email, req.user.id]);
     if (clash.rowCount) return res.status(409).json({ error: 'Email already in use.' });
@@ -549,32 +740,31 @@ app.patch('/api/profile', requireAuth, asyncRoute(async (req, res) => {
     const ok = await bcrypt.compare(currentPassword, u.rows[0].password_hash);
     if (!ok) return res.status(401).json({ error: 'Current password is incorrect.' });
     const hash = await bcrypt.hash(newPassword, 12);
-    await pool.query('UPDATE users SET password_hash=$1, updated_at=NOW() WHERE id=$2', [hash, req.user.id]);
+    await pool.query('UPDATE users SET password_hash=$1, password_changed_at=$2, updated_at=NOW() WHERE id=$3', [hash, new Date(), req.user.id]);
   }
   const sets = []; const vals = []; let i = 1;
   if (fullName !== undefined) { sets.push(`full_name=$${i++}`); vals.push(fullName); }
-  if (phone !== undefined) { sets.push(`phone=$${i++}`); vals.push(phone); }
+  if (phone !== undefined) { sets.push(`phone=$${i++}`); vals.push(phone); sets.push(`phone_norm=$${i++}`); vals.push(phoneNorm); }
   if (email !== undefined) { sets.push(`email=$${i++}`); vals.push(email); }
+  if (req.body.removeAvatar === true) sets.push("avatar_url=''", 'avatar_data=NULL', "avatar_mime=''");
   if (sets.length) {
     sets.push('updated_at=NOW()');
     vals.push(req.user.id);
     await pool.query(`UPDATE users SET ${sets.join(',')} WHERE id=$${i}`, vals);
   }
-  const updated = await pool.query('SELECT id,email,full_name,phone,role FROM users WHERE id=$1', [req.user.id]);
-  const token = signToken({ id: updated.rows[0].id, email: updated.rows[0].email, role: updated.rows[0].role, fullName: updated.rows[0].full_name });
-  setAuthCookie(res, token);
+  const updated = await pool.query('SELECT id,email,full_name,phone,role,avatar_url FROM users WHERE id=$1', [req.user.id]);
+  setAuthCookie(res, updated.rows[0]);
   res.json(updated.rows[0]);
 }));
 
-app.post('/api/bookings', bookingLimiter, asyncRoute(async (req, res) => {
+app.post('/api/bookings', requireAuth, bookingLimiter, asyncRoute(async (req, res) => {
   const name = cleanText(req.body.name, 100);
   const phone = cleanText(req.body.phone, 30).replace(/[\s()-]/g, '');
   const serviceId = cleanText(req.body.service, 80);
   const date = cleanText(req.body.date, 10);
   const time = cleanText(req.body.time, 5);
   const notes = cleanText(req.body.notes, 500);
-  const session = verifyToken(getCookie(req, 'pinnacle_session'));
-  const userId = session && session.role === 'client' ? session.id : null;
+  const userId = req.user.role !== 'admin' ? req.user.id : null;
   if (name.length < 2) return res.status(400).json({ error: 'Enter your full name.' });
   if (!/^\+?[0-9]{9,15}$/.test(phone)) return res.status(400).json({ error: 'Enter a valid phone number.' });
   const todayParts = new Intl.DateTimeFormat('en-CA', { timeZone: salon.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
@@ -664,7 +854,6 @@ app.get('/api/availability', asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/my/bookings', requireAuth, asyncRoute(async (req, res) => {
-  if (req.user.role !== 'client') return res.status(403).json({ error: 'Clients only.' });
   const r = await pool.query('SELECT id,service_name,price,duration,appointment_date,appointment_time,status,notes,created_at FROM bookings WHERE user_id=$1 ORDER BY appointment_date DESC, appointment_time DESC', [req.user.id]);
   res.json(r.rows);
 }));
@@ -710,7 +899,7 @@ app.get('/api/presence/:userId', requireAuth, (req, res) => {
 app.get('/api/messages/conversations', requireAuth, asyncRoute(async (req, res) => {
   touchPresence(req.user.id);
   if (req.user.role !== 'admin') {
-    const admin = await pool.query("SELECT id, full_name FROM users WHERE role='admin' LIMIT 1");
+    const admin = await pool.query("SELECT id, full_name FROM users WHERE role='admin' ORDER BY created_at LIMIT 1");
     if (!admin.rowCount) return res.json([]);
     const a = admin.rows[0];
     const last = await pool.query(
@@ -753,7 +942,7 @@ app.get('/api/messages/conversations', requireAuth, asyncRoute(async (req, res) 
             WHERE m2.to_user_id=$1 AND m2.from_user_id=p.peer_id AND m2.read=FALSE) AS unread
     FROM people p
     JOIN users u ON u.id = p.peer_id
-    WHERE u.role = 'client'
+    WHERE u.role IN ('client','staff')
     ORDER BY last_at DESC NULLS LAST
   `, [req.user.id]);
 
@@ -836,8 +1025,8 @@ app.post('/api/messages', requireAuth, asyncRoute(async (req, res) => {
   const bookingId = cleanText(req.body.bookingId || '', 30) || null;
   if (body.length < 1) return res.status(400).json({ error: 'Message cannot be empty.' });
   let toUserId = null;
-  if (req.user.role === 'client') {
-    const admin = await pool.query("SELECT id FROM users WHERE role='admin' LIMIT 1");
+  if (req.user.role !== 'admin') {
+    const admin = await pool.query("SELECT id FROM users WHERE role='admin' ORDER BY created_at LIMIT 1");
     if (!admin.rowCount) return res.status(500).json({ error: 'No admin available.' });
     toUserId = admin.rows[0].id;
   } else {
@@ -866,7 +1055,14 @@ app.get('/api/admin/me', requireAdmin, asyncRoute(async (req, res) => {
 
 app.get('/api/admin/bookings', requireAdmin, asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT b.*, u.email AS client_email FROM bookings b LEFT JOIN users u ON u.id = b.user_id ORDER BY b.appointment_date DESC, b.appointment_time DESC LIMIT 200`);
-  res.json(r.rows);
+  res.json(r.rows.map(b => {
+    const when = `${b.service_name} on ${niceDate(b.appointment_date)} at ${String(b.appointment_time).slice(0, 5)}`;
+    const text = b.status === 'Confirmed' ? `Hello ${b.customer_name}, your booking for ${when} is confirmed. We look forward to seeing you!`
+      : b.status === 'Cancelled' ? `Hello ${b.customer_name}, your booking for ${when} has been cancelled. Please message us to choose another time.`
+      : b.status === 'Completed' ? `Hello ${b.customer_name}, thank you for visiting us!`
+      : `Hello ${b.customer_name}, we received your booking request for ${when}.`;
+    return { ...b, client_whatsapp: `https://wa.me/${waNumber(b.phone)}?text=${encodeURIComponent(text)}` };
+  }));
 }));
 
 app.patch('/api/admin/bookings/:id', requireAdmin, asyncRoute(async (req, res) => {
@@ -879,24 +1075,16 @@ app.patch('/api/admin/bookings/:id', requireAdmin, asyncRoute(async (req, res) =
   // Notify client in-app when confirmed / cancelled / completed
   if (b.user_id && ['Confirmed', 'Cancelled', 'Completed'].includes(status)) {
     const msg = status === 'Confirmed'
-      ? `Your booking ${b.id} for ${b.service_name} on ${String(b.appointment_date).slice(0,10)} at ${String(b.appointment_time).slice(0,5)} is CONFIRMED. We look forward to seeing you!`
+      ? `Your booking ${b.id} for ${b.service_name} on ${niceDate(b.appointment_date)} at ${String(b.appointment_time).slice(0,5)} is CONFIRMED. We look forward to seeing you!`
       : status === 'Cancelled'
-      ? `Your booking ${b.id} for ${b.service_name} on ${String(b.appointment_date).slice(0,10)} has been cancelled. Message us if you need to rebook.`
+      ? `Your booking ${b.id} for ${b.service_name} on ${niceDate(b.appointment_date)} has been cancelled. Message us if you need to rebook.`
       : `Thanks for visiting! Your booking ${b.id} is marked completed. We'd love a quick review from your account.`;
     await pool.query(
       `INSERT INTO messages(id,booking_id,from_user_id,to_user_id,sender_role,body) VALUES($1,$2,$3,$4,'admin',$5)`,
       [makeId('MSG'), b.id, req.user.id, b.user_id, msg]
     );
   }
-  const wa = (await pool.query("SELECT value FROM salon_settings WHERE key='whatsapp'")).rows[0]?.value || salon.whatsapp;
-  res.json({
-    ...b,
-    notify: {
-      whatsapp: wa && status === 'Confirmed'
-        ? `https://wa.me/${String(wa).replace(/\D/g,'')}?text=${encodeURIComponent(`Hi ${b.customer_name}, your booking ${b.id} for ${b.service_name} on ${String(b.appointment_date).slice(0,10)} at ${String(b.appointment_time).slice(0,5)} is confirmed.`)}`
-        : null
-    }
-  });
+  res.json({ ...b, clientNotified: !!b.user_id && status !== 'Requested' });
 }));
 
 app.delete('/api/admin/bookings/:id', requireAdmin, asyncRoute(async (req, res) => {
@@ -947,7 +1135,7 @@ app.patch('/api/admin/services/:id', requireAdmin, asyncRoute(async (req, res) =
 }));
 
 app.get('/api/admin/settings', requireAdmin, asyncRoute(async (req, res) => {
-  const r = await pool.query('SELECT key,value FROM salon_settings');
+  const r = await pool.query("SELECT key,value FROM salon_settings WHERE key <> 'owner_reset_marker'");
   res.json(Object.fromEntries(r.rows.map(x => [x.key, x.value])));
 }));
 
@@ -972,7 +1160,7 @@ const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot
   for (const [k, v] of updates) {
     await pool.query('INSERT INTO salon_settings(key,value,updated_at) VALUES($1,$2,NOW()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()', [k, v]);
   }
-  const r = await pool.query('SELECT key,value FROM salon_settings');
+  const r = await pool.query("SELECT key,value FROM salon_settings WHERE key <> 'owner_reset_marker'");
   res.json(Object.fromEntries(r.rows.map(x => [x.key, x.value])));
 }));
 
@@ -983,7 +1171,6 @@ app.get('/api/admin/clients', requireAdmin, asyncRoute(async (req, res) => {
 
 // —— Client cancel own booking ——
 app.patch('/api/my/bookings/:id/cancel', requireAuth, asyncRoute(async (req, res) => {
-  if (req.user.role !== 'client') return res.status(403).json({ error: 'Clients only.' });
   const id = cleanText(req.params.id, 30);
   const r = await pool.query(
     `UPDATE bookings SET status='Cancelled', updated_at=NOW()
@@ -1023,10 +1210,15 @@ app.get('/api/admin/stats', requireAdmin, asyncRoute(async (req, res) => {
 app.get('/api/admin/bookings/export', requireAdmin, asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT id, customer_name, phone, service_name, price, appointment_date, appointment_time, status, notes, created_at FROM bookings ORDER BY appointment_date DESC, appointment_time DESC LIMIT 2000`);
   const header = 'id,customer_name,phone,service_name,price,appointment_date,appointment_time,status,notes,created_at';
-  const lines = r.rows.map(b => [b.id, b.customer_name, b.phone, b.service_name, b.price, b.appointment_date, b.appointment_time, b.status, (b.notes||'').replace(/"/g,'""'), b.created_at].map(v => `"${String(v ?? '').replace(/"/g,'""')}"`).join(','));
+  const cell = v => {
+    let t = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(t) && !/^\+?\d+$/.test(t)) t = "'" + t; // stop spreadsheets running typed-in formulas
+    return `"${t.replace(/"/g, '""')}"`;
+  };
+  const lines = r.rows.map(b => [b.id, b.customer_name, b.phone, b.service_name, b.price, b.appointment_date, String(b.appointment_time).slice(0, 5), b.status, b.notes, localStamp(b.created_at)].map(cell).join(','));
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="bookings.csv"');
-  res.send([header, ...lines].join('\n'));
+  res.send('\ufeff' + [header, ...lines].join('\r\n'));
 }));
 
 // —— Gallery public + admin ——
@@ -1165,7 +1357,7 @@ app.post('/api/profile/avatar', requireAuth, uploadMiddleware, asyncRoute(async 
   if (!req.file || !req.file.buffer) return res.status(400).json({ error: 'Choose a photo.' });
   if (!req.file.mimetype.startsWith('image/')) return res.status(400).json({ error: 'Profile photo must be an image.' });
   if (req.file.size > 5 * 1024 * 1024) return res.status(400).json({ error: 'Photo max 5MB.' });
-  const url = '/api/avatar/' + req.user.id;
+  const url = '/api/avatar/' + req.user.id + '?v=' + Date.now();
   await pool.query(
     'UPDATE users SET avatar_url=$1, avatar_data=$2, avatar_mime=$3, updated_at=NOW() WHERE id=$4',
     [url, req.file.buffer, req.file.mimetype, req.user.id]
@@ -1179,18 +1371,30 @@ app.get('/api/reviews', asyncRoute(async (req, res) => {
   res.json(r.rows);
 }));
 
+// Completed visits by this person that have no review yet
+app.get('/api/my/reviewable', requireAuth, asyncRoute(async (req, res) => {
+  const r = await pool.query(
+    `SELECT b.id, b.service_name, b.appointment_date FROM bookings b
+     WHERE b.user_id=$1 AND b.status='Completed' AND NOT EXISTS (SELECT 1 FROM reviews v WHERE v.booking_id=b.id)
+     ORDER BY b.appointment_date DESC LIMIT 20`, [req.user.id]);
+  res.json(r.rows);
+}));
+
 app.post('/api/reviews', requireAuth, asyncRoute(async (req, res) => {
-  if (req.user.role !== 'client') return res.status(403).json({ error: 'Clients only.' });
   const rating = Number(req.body.rating);
   const comment = cleanText(req.body.comment, 500);
-  const bookingId = cleanText(req.body.bookingId || '', 30) || null;
+  const bookingId = cleanText(req.body.bookingId || '', 30);
   if (!Number.isInteger(rating) || rating < 1 || rating > 5) return res.status(400).json({ error: 'Rating must be 1–5.' });
-  const u = await pool.query('SELECT full_name FROM users WHERE id=$1', [req.user.id]);
-  const id = makeId('REV');
+  const visit = await pool.query("SELECT id FROM bookings WHERE id=$1 AND user_id=$2 AND status='Completed'", [bookingId, req.user.id]);
+  if (!visit.rowCount) return res.status(403).json({ error: 'You can review a service after your visit is completed.' });
+  const done = await pool.query('SELECT 1 FROM reviews WHERE booking_id=$1', [bookingId]);
+  if (done.rowCount) return res.status(409).json({ error: 'You already reviewed this visit. Thank you!' });
   const r = await pool.query(
-    `INSERT INTO reviews(id,booking_id,user_id,customer_name,rating,comment,approved) VALUES($1,$2,$3,$4,$5,$6,FALSE) RETURNING id,rating,comment,created_at`,
-    [id, bookingId, req.user.id, u.rows[0]?.full_name || 'Client', rating, comment]
+    `INSERT INTO reviews(id,booking_id,user_id,customer_name,rating,comment,approved) VALUES($1,$2,$3,$4,$5,$6,FALSE)
+     ON CONFLICT DO NOTHING RETURNING id,rating,comment,created_at`,
+    [makeId('REV'), bookingId, req.user.id, req.user.fullName || 'Client', rating, comment]
   );
+  if (!r.rowCount) return res.status(409).json({ error: 'You already reviewed this visit. Thank you!' });
   res.status(201).json({ ...r.rows[0], message: 'Thank you! Your review will appear after approval.' });
 }));
 
@@ -1233,7 +1437,7 @@ app.post('/api/admin/staff/assign', requireAdmin, asyncRoute(async (req, res) =>
   try { await pool.query(`ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check`); } catch (e) {}
   try { await pool.query(`ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('client','admin','staff'))`); } catch (e) {}
 
-  const email = cleanText(req.body.email, 200).toLowerCase();
+  const person = await findUser(req.body.email);
   const role = cleanText(req.body.role || 'staff', 20);
   let categories = req.body.categories;
   let serviceIds = req.body.services;
@@ -1244,7 +1448,8 @@ app.post('/api/admin/staff/assign', requireAdmin, asyncRoute(async (req, res) =>
   categories = categories.map(c => cleanText(String(c), 60)).filter(Boolean);
   serviceIds = serviceIds.map(c => cleanText(String(c), 50)).filter(Boolean);
 
-  if (!validEmail(email)) return res.status(400).json({ error: 'Valid email required. Person must sign up first.' });
+  if (!person) return res.status(404).json({ error: 'No account with that phone number or email. They must create an account first, then you assign them.' });
+  if (person.id === req.user.id && role !== 'admin') return res.status(400).json({ error: 'You cannot remove your own owner access.' });
   if (!['staff', 'admin'].includes(role)) return res.status(400).json({ error: 'Role must be staff or admin.' });
   if (role === 'staff' && !categories.length && !serviceIds.length) {
     return res.status(400).json({ error: 'Choose at least one service category or specific service.' });
@@ -1252,9 +1457,9 @@ app.post('/api/admin/staff/assign', requireAdmin, asyncRoute(async (req, res) =>
   const catStr = categories.join(', ');
   const svcStr = serviceIds.join(',');
   const r = await pool.query(
-    `UPDATE users SET role=$1, staff_categories=$2, staff_services=$3, updated_at=NOW() WHERE email=$4
+    `UPDATE users SET role=$1, staff_categories=$2, staff_services=$3, updated_at=NOW() WHERE id=$4
      RETURNING id, email, full_name, phone, role, staff_categories, staff_services`,
-    [role, catStr, svcStr, email]
+    [role, catStr, svcStr, person.id]
   );
   if (!r.rowCount) return res.status(404).json({ error: 'No user with that email. They must create an account first, then you assign them.' });
   res.json(r.rows[0]);
@@ -1328,6 +1533,7 @@ app.post('/api/admin/reminders/run', requireAdmin, asyncRoute(async (req, res) =
 }));
 
 
+app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }));
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.use((err, req, res, next) => {
   console.error('Request error:', err.message);

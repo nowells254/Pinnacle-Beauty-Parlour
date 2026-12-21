@@ -57,6 +57,7 @@ This project is complete as an initial deployable business application, but it h
 | `SESSION_SECRET` | Yes in production | Random secret, at least 32 characters; Render Blueprint can generate it. |
 | `ADMIN_EMAIL` | Yes in production | Owner login email. |
 | `ADMIN_PASSWORD` | Yes in production | Unique owner password, 12+ characters. |
+| `OWNER_RESET_PASSWORD` | No | Emergency only. If the owner forgets the password: set this (12+ characters), deploy, log in, then delete it. |
 | `SALON_NAME` | No | Public salon name. |
 | `SALON_WHATSAPP` | No | WhatsApp phone in international format. |
 | `SALON_CURRENCY` | No | Defaults to `KSh`. |

@@ -19,6 +19,7 @@ function setAppMode(mode) {
   try { sessionStorage.setItem('pinnacle_mode', mode === 'website' ? 'website' : 'app'); } catch {}
 }
 function goToWebsite() {
+  if (!user) return setAppMode('app'); // an account is needed to go further
   stopMsgPoll();
   $('#dashModal')?.classList.add('hidden');
   document.body.classList.remove('dash-open');
@@ -64,6 +65,11 @@ function money(n) {
   return `${config.currency || 'KSh'} ${Number(n).toLocaleString('en-KE')}`;
 }
 
+function niceDate(d) {
+  const t = new Date(String(d).slice(0, 10) + 'T00:00:00Z');
+  return Number.isNaN(t.getTime()) ? String(d) : t.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+
 function todayLocal() {
   const p = new Intl.DateTimeFormat('en-CA', { timeZone: config.timeZone || 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
   const o = Object.fromEntries(p.map(x => [x.type, x.value]));
@@ -74,6 +80,70 @@ function openAuth(tab = 'login') {
   $('#authModal').classList.remove('hidden');
   switchAuthTab(tab);
 }
+// ---- Recovery code kept on this device (clients only, never the owner or staff) ----
+const SAVED_KEY = 'pinnacle_saved';
+function loginKeyOf(v) {
+  v = String(v || '').trim().toLowerCase();
+  if (v.includes('@')) return v;
+  let n = v.replace(/\D/g, '').replace(/^00/, '');
+  if (/^2540[17]\d{8}$/.test(n)) n = '254' + n.slice(4);
+  if (/^0[17]\d{8}$/.test(n)) n = '254' + n.slice(1);
+  if (/^[17]\d{8}$/.test(n)) n = '254' + n;
+  return n;
+}
+function savedAll() { try { return JSON.parse(localStorage.getItem(SAVED_KEY)) || []; } catch { return []; } }
+function writeSaved(list) { try { localStorage.setItem(SAVED_KEY, JSON.stringify(list.slice(0, 5))); } catch {} }
+function findSaved(login) { const k = loginKeyOf(login); return k ? savedAll().find(x => x.keys.includes(k)) : null; }
+function savedCode(login) { return findSaved(login)?.code || ''; }
+function removeSaved(login) { const k = loginKeyOf(login); writeSaved(savedAll().filter(x => !x.keys.includes(k))); }
+function rememberCode(code) {
+  if (!user || !code) return;
+  const rest = savedAll().filter(x => x.id !== user.id);
+  if (user.role !== 'client') return writeSaved(rest);
+  writeSaved([{ id: user.id, login: user.phone || user.email, keys: [loginKeyOf(user.phone), loginKeyOf(user.email)].filter(Boolean), code }, ...rest]);
+}
+async function keepCode() {
+  if (!user) return;
+  try { rememberCode((await api('/api/recovery-code')).recoveryCode); } catch {}
+  try { await navigator.storage?.persist?.(); } catch {} // ask the browser not to clear it
+}
+function fillSavedCode(login) {
+  const f = $('#resetForm');
+  const code = savedCode(login);
+  if (code) f.code.value = code;
+  $('#foundCode').classList.toggle('hidden', !code);
+  $('#forgetDevice').classList.toggle('hidden', !code);
+}
+function openReset(login) {
+  const f = $('#resetForm');
+  const who = login || savedAll()[0]?.login || '';
+  f.reset();
+  feedback($('#resetFeedback'), '');
+  f.login.value = who;
+  openAuth('reset');
+  fillSavedCode(who);
+}
+function showCode(code, mustSave) {
+  $('#myCode').textContent = code;
+  $('#codeSavedNote').textContent = (user?.role === 'client' ? 'It is saved on this device. Also take' : 'Take') + " a screenshot, in case you lose or change your phone. Don't share it with anyone.";
+  $('#codeCheck').checked = false;
+  $('#codeCheckRow').classList.toggle('hidden', !mustSave);
+  $('#codeNew').classList.toggle('hidden', mustSave);
+  $('#codeDone').disabled = mustSave;
+  $('#codeDone').textContent = mustSave ? 'Continue' : 'Close';
+  $('#codeModal').classList.remove('hidden');
+}
+function signedIn(d) {
+  user = { id: d.id, email: d.email || '', phone: d.phone || '', role: d.role, fullName: d.fullName || '' };
+  updateAuthBtn();
+  closeAuth();
+  $('#recoverHint')?.classList.add('hidden');
+  setAppMode('app');
+  openDash();
+  if (d.recoveryCode) rememberCode(d.recoveryCode);
+  keepCode();
+}
+
 function closeAuth() { $('#authModal').classList.add('hidden'); }
 
 function switchAuthTab(tab) {
@@ -106,7 +176,8 @@ async function checkAuth() {
   try {
     const d = await api('/api/me');
     if (d.authenticated) {
-      user = { id: d.id, email: d.email, role: d.role, fullName: d.fullName || '', avatarUrl: d.avatarUrl || '' };
+      user = { id: d.id, email: d.email || '', phone: d.phone || '', role: d.role, fullName: d.fullName || '', avatarUrl: d.avatarUrl || '' };
+      keepCode();
     } else {
       user = null;
     }
@@ -216,6 +287,7 @@ async function submitBooking(e) {
     };
     const d = await api('/api/bookings', { method: 'POST', body: JSON.stringify(body) });
     form.reset();
+    prefillBooking();
     $('#bookingTime').innerHTML = '<option value="">Select date & service first</option>';
     showSuccess(d);
   } catch (err) {
@@ -242,13 +314,13 @@ function openDash() {
   if (!user) return openAuth('login');
   $('#dashModal').classList.remove('hidden');
   document.body.classList.add('dash-open');
-  const displayName = (user.fullName && user.fullName.trim()) ? user.fullName.trim() : (user.email || 'Account');
+  const displayName = (user.fullName && user.fullName.trim()) ? user.fullName.trim() : (user.email || user.phone || 'Account');
   $('#dashTitle').textContent = user.role === 'admin' ? 'Overview' : 'My account';
-  $('#dashUser').textContent = displayName + (user.email ? ' · ' + user.email : '');
+  $('#dashUser').textContent = displayName + (user.email || user.phone ? ' · ' + (user.email || user.phone) : '');
   if ($('#dashSideBiz')) $('#dashSideBiz').textContent = (config.name || 'Pinnacle').split(' ')[0];
   if ($('#dashSideName')) $('#dashSideName').textContent = displayName;
-  if ($('#dashSideEmail')) $('#dashSideEmail').textContent = user.email || '';
-  if ($('#dashSideRole')) $('#dashSideRole').textContent = user.role === 'admin' ? 'Admin' : 'Client';
+  if ($('#dashSideEmail')) $('#dashSideEmail').textContent = user.email || user.phone || '';
+  if ($('#dashSideRole')) $('#dashSideRole').textContent = user.role === 'admin' ? 'Admin' : user.role === 'staff' ? 'Staff' : 'Client';
   setUserAvatarUI(displayName, user.avatarUrl);
   document.querySelectorAll('#dashModal .brand-mark').forEach(el => {
     el.textContent = logoInitials(config.name || 'P');
@@ -262,12 +334,21 @@ function openDash() {
     user.fullName = p.full_name || user.fullName;
     user.avatarUrl = p.avatar_url || '';
     user.email = p.email || user.email;
+    user.phone = p.phone || '';
+    prefillBooking();
     const dn = (user.fullName && user.fullName.trim()) ? user.fullName.trim() : user.email;
     if ($('#dashSideName')) $('#dashSideName').textContent = dn;
-    if ($('#dashSideEmail')) $('#dashSideEmail').textContent = user.email || '';
-    if ($('#dashUser')) $('#dashUser').textContent = dn + (user.email ? ' · ' + user.email : '');
+    if ($('#dashSideEmail')) $('#dashSideEmail').textContent = user.email || user.phone || '';
+    if ($('#dashUser')) $('#dashUser').textContent = dn + (user.email || user.phone ? ' · ' + (user.email || user.phone) : '');
     setUserAvatarUI(dn, user.avatarUrl);
   }).catch(() => {});
+}
+
+function prefillBooking() {
+  const f = $('#bookingForm');
+  if (!f || !user || user.role === 'admin') return;
+  if (!f.name.value) f.name.value = user.fullName || '';
+  if (!f.phone.value) f.phone.value = user.phone || '';
 }
 
 function closeDash() {
@@ -294,6 +375,7 @@ function renderDashTabs() {
   } else {
     tabs.innerHTML = `
       <button class="dash-tab active" data-tab="mybookings">My bookings</button>
+      <button class="dash-tab" data-tab="book">Book a service</button>
       <button class="dash-tab" data-tab="messages">Messages</button>
       <button class="dash-tab" data-tab="review">Leave review</button>
       <button class="dash-tab" data-tab="profile">Profile</button>`;
@@ -307,6 +389,7 @@ function renderDashTabs() {
   });
 }
 async function loadDashTab(tab) {
+  if (tab === 'book') { goToWebsite(); $('#services')?.scrollIntoView(); return; }
   const host = $('#dashContent');
   const titles = {
     overview: 'Overview', bookings: 'Bookings', mybookings: 'My bookings',
@@ -350,13 +433,14 @@ async function renderAdminBookings(host) {
               <td>${esc(b.id)}</td>
               <td>${esc(b.customer_name)}<br><small>${esc(b.phone)}</small></td>
               <td>${esc(b.service_name)}</td>
-              <td>${esc(String(b.appointment_date).slice(0, 10))}</td>
+              <td>${esc(niceDate(b.appointment_date))}</td>
               <td>${esc(String(b.appointment_time).slice(0, 5))}</td>
               <td><span class="status status-${esc(b.status)}">${esc(b.status)}</span></td>
               <td class="dash-actions">
                 ${b.status === 'Requested' ? `<button class="btn-sm btn-confirm" data-status="Confirmed" data-id="${esc(b.id)}">Confirm</button>` : ''}
                 ${b.status !== 'Cancelled' && b.status !== 'Completed' ? `<button class="btn-sm btn-cancel" data-status="Cancelled" data-id="${esc(b.id)}">Cancel</button>` : ''}
                 ${b.status === 'Confirmed' ? `<button class="btn-sm btn-confirm" data-status="Completed" data-id="${esc(b.id)}">Complete</button>` : ''}
+                <a class="btn-sm btn-wa" href="${esc(b.client_whatsapp)}" target="_blank" rel="noopener">WhatsApp</a>
                 <button class="btn-sm btn-delete" data-delete="${esc(b.id)}">Delete</button>
               </td>
             </tr>`).join('')}
@@ -370,7 +454,7 @@ async function renderAdminBookings(host) {
           method: 'PATCH',
           body: JSON.stringify({ status: btn.dataset.status })
         });
-        toast(out.notify?.whatsapp ? `Marked ${btn.dataset.status} · client notified` : `Marked as ${btn.dataset.status}`);
+        toast(out.clientNotified ? `Marked ${btn.dataset.status} · client told in the app` : `Marked ${btn.dataset.status} · use the WhatsApp button to tell the client`);
         loadDashTab('bookings');
       } catch (e) { toast(e.message); }
     });
@@ -390,7 +474,7 @@ async function renderAdminBookings(host) {
 async function renderMyBookings(host) {
   const rows = await api('/api/my/bookings');
   if (!rows.length) {
-    host.innerHTML = '<div class="empty">You have no bookings yet. <button type="button" class="btn btn-primary btn-sm" id="emptyBookNow">Book on website</button></div>';
+    host.innerHTML = '<div class="empty">You have no bookings yet. <button type="button" class="btn btn-primary btn-sm" id="emptyBookNow">Book a service</button></div>';
     $('#emptyBookNow')?.addEventListener('click', () => { goToWebsite(); location.hash = 'booking'; });
     return;
   }
@@ -402,7 +486,7 @@ async function renderMyBookings(host) {
           ${rows.map(b => `
             <tr>
               <td>${esc(b.service_name)}</td>
-              <td>${esc(String(b.appointment_date).slice(0, 10))}</td>
+              <td>${esc(niceDate(b.appointment_date))}</td>
               <td>${esc(String(b.appointment_time).slice(0, 5))}</td>
               <td><span class="status status-${esc(b.status)}">${esc(b.status)}</span></td>
               <td>${money(b.price)}</td>
@@ -729,7 +813,7 @@ async function renderOverview(host) {
       <div class="stat-card"><strong>${st.admins || 0}</strong><span>Admins</span></div>
       <div class="stat-card"><strong>${st.completed}</strong><span>Completed</span></div>
     </div>
-    <h3 style="margin:8px 0 10px;color:var(--plum)">Today · ${esc(st.date)}</h3>
+    <h3 style="margin:8px 0 10px;color:var(--plum)">Today · ${esc(niceDate(st.date))}</h3>
     ${st.today.length ? `<div style="overflow-x:auto"><table class="dash-table"><thead><tr><th>Time</th><th>Client</th><th>Service</th><th>Status</th></tr></thead><tbody>
       ${st.today.map(b => `<tr><td>${esc(String(b.appointment_time).slice(0,5))}</td><td>${esc(b.customer_name)}</td><td>${esc(b.service_name)}</td><td><span class="status status-${esc(b.status)}">${esc(b.status)}</span></td></tr>`).join('')}
     </tbody></table></div>` : '<div class="empty">No appointments today.</div>'}
@@ -840,10 +924,10 @@ async function renderStaff(host) {
   });
 
   host.innerHTML = `
-    <p class="muted">1) Person creates an account · 2) You enter their email · 3) Tick categories and/or specific services they offer.</p>
+    <p class="muted">1) Person creates an account · 2) You enter their phone number or email · 3) Tick categories and/or specific services they offer.</p>
     <form id="staffForm" class="service-form" style="margin-bottom:20px;max-width:560px">
-      <label>Staff email (must already have an account)
-        <input name="email" type="email" required placeholder="stylist@email.com">
+      <label>Staff phone number or email (must already have an account)
+        <input name="email" required placeholder="07XX XXX XXX">
       </label>
       <label>Role
         <select name="role">
@@ -875,9 +959,10 @@ async function renderStaff(host) {
       </fieldset>
       <button type="submit" class="btn btn-primary btn-sm">Add / update staff</button>
     </form>
+    <div id="resetCodeBox" class="reset-code-box hidden"></div>
     <h3 style="margin:0 0 10px;color:var(--plum)">Team (${people.length})</h3>
     ${people.length ? `<div style="overflow-x:auto"><table class="dash-table">
-      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Categories</th><th>Services</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Contact</th><th>Role</th><th>Categories</th><th>Services</th><th></th></tr></thead>
       <tbody>
         ${people.map(p => {
           const svcIds = String(p.staff_services || '').split(',').filter(Boolean);
@@ -887,12 +972,13 @@ async function renderStaff(host) {
           }).join(', ');
           return `<tr>
             <td>${esc(p.full_name || '—')}</td>
-            <td>${esc(p.email)}</td>
+            <td>${esc(p.email || p.phone)}</td>
             <td><span class="status status-${esc(p.role)}">${esc(p.role)}</span></td>
             <td>${esc(p.staff_categories || (p.role === 'admin' ? 'All' : '—'))}</td>
             <td>${esc(svcNames || '—')}</td>
             <td>${p.id === (user && user.id) ? '<small class="muted">You</small>' :
-              `<button type="button" class="btn btn-outline btn-sm" data-demote="${esc(p.id)}">Remove</button>`}</td>
+              `<button type="button" class="btn btn-outline btn-sm" data-demote="${esc(p.id)}">Remove</button>
+               <button type="button" class="btn btn-outline btn-sm" data-reset-code="${esc(p.id)}" data-name="${esc(p.full_name || p.email || p.phone)}">Reset password</button>`}</td>
           </tr>`;
         }).join('')}
       </tbody>
@@ -917,6 +1003,7 @@ async function renderStaff(host) {
       loadDashTab('staff');
     } catch (err) { toast(err.message); }
   });
+  bindResetCodeButtons(host);
   host.querySelectorAll('[data-demote]').forEach(btn => {
     btn.addEventListener('click', async () => {
       if (!confirm('Remove this person from staff? They become a client again.')) return;
@@ -930,9 +1017,19 @@ async function renderStaff(host) {
 }
 
 async function renderClientReview(host) {
+  const visits = await api('/api/my/reviewable');
+  if (!visits.length) {
+    host.innerHTML = '<div class="empty">You can leave a review here after a visit is completed.</div>';
+    return;
+  }
   host.innerHTML = `
     <form id="reviewForm" class="profile-form">
       <p class="muted">Share how your visit went. Reviews appear after approval.</p>
+      <label>Which visit?
+        <select name="bookingId" required>
+          ${visits.map(v => `<option value="${esc(v.id)}">${esc(v.service_name)} · ${esc(niceDate(v.appointment_date))}</option>`).join('')}
+        </select>
+      </label>
       <label>Rating
         <select name="rating" required>
           <option value="5">5 ★★★★★</option>
@@ -949,10 +1046,27 @@ async function renderClientReview(host) {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
-      const d = await api('/api/reviews', { method: 'POST', body: JSON.stringify({ rating: Number(fd.get('rating')), comment: fd.get('comment') }) });
+      const d = await api('/api/reviews', { method: 'POST', body: JSON.stringify({ bookingId: fd.get('bookingId'), rating: Number(fd.get('rating')), comment: fd.get('comment') }) });
       toast(d.message || 'Thanks!');
-      e.target.reset();
+      loadDashTab('review');
     } catch (err) { toast(err.message); }
+  });
+}
+
+// Owner gives a one-time code to someone who forgot their password
+function bindResetCodeButtons(host) {
+  host.querySelectorAll('[data-reset-code]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      if (!confirm(`Create a password reset code for ${btn.dataset.name}?\n\nFirst make sure it is really them, for example by calling their phone number.`)) return;
+      try {
+        const d = await api(`/api/admin/users/${encodeURIComponent(btn.dataset.resetCode)}/reset-code`, { method: 'POST' });
+        const box = host.querySelector('#resetCodeBox');
+        box.innerHTML = `<strong>Reset code for ${esc(d.name || d.email)}: <span class="reset-code">${esc(d.code)}</span></strong>
+          <p>Give this code only to them. It works once, for ${d.hours} hours. They open Forgot password and type it in the Recovery code box.</p>`;
+        box.classList.remove('hidden');
+        box.scrollIntoView({ block: 'center' });
+      } catch (e) { toast(e.message); }
+    });
   });
 }
 
@@ -1041,20 +1155,21 @@ async function renderProfile(host) {
       <label>Profile photo
         <input type="file" id="avatarFile" accept="image/*">
       </label>
-      <input type="hidden" name="avatarUrl" id="avatarUrlField" value="${esc(p.avatar_url || '')}">
       <p class="muted">Choose a photo from your phone or computer. Leave empty to keep initials.</p>
       <button type="button" class="btn btn-outline btn-sm" id="clearAvatar">Remove photo</button>
       <label>Full name<input name="fullName" value="${esc(p.full_name || '')}" required></label>
-      <label>Email<input name="email" type="email" value="${esc(p.email || '')}" required></label>
-      <label>Phone<input name="phone" value="${esc(p.phone || '')}"></label>
+      <label>Phone number<input name="phone" type="tel" value="${esc(p.phone || '')}"></label>
+      <label>Email (optional)<input name="email" type="email" value="${esc(p.email || '')}"></label>
       <hr style="border:none;border-top:1px solid var(--line);margin:8px 0">
       <p class="muted">Change password (optional)</p>
       <label>Current password<input name="currentPassword" type="password"></label>
       <label>New password<input name="newPassword" type="password" minlength="8"></label>
-      <p class="muted">Forgot password? Sign out, open Log in → Forgot password.</p>
+      <p class="muted">Forgot the current one? Sign out, then tap Forgot password.</p>
       <button type="submit" class="btn btn-primary btn-sm">Save profile</button>
       <button type="button" class="btn btn-outline btn-sm" id="logoutBtn" style="margin-top:8px">Sign out</button>
     </form>`;
+  let removeAvatar = false;
+  if (p.avatar_url) $('#profileAvatarFallback')?.classList.add('hidden');
   $('#avatarFile')?.addEventListener('change', async e => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1063,6 +1178,7 @@ async function renderProfile(host) {
       toast('Uploading photo…');
       const updated = await uploadFormFile('/api/profile/avatar', file);
       user = { ...user, avatarUrl: updated.avatar_url || '' };
+      removeAvatar = false;
       const prev = $('#profileAvatarPreview');
       const fb = $('#profileAvatarFallback');
       if (prev && updated.avatar_url) { prev.src = updated.avatar_url; prev.classList.remove('hidden'); }
@@ -1072,8 +1188,8 @@ async function renderProfile(host) {
     } catch (err) { toast(err.message); }
   });
   $('#clearAvatar')?.addEventListener('click', () => {
-    const field = $('#avatarUrlField');
-    if (field) field.value = '';
+    removeAvatar = true;
+    toast('Tap Save profile to finish removing the photo');
     if ($('#avatarFile')) $('#avatarFile').value = '';
     $('#profileAvatarPreview')?.classList.add('hidden');
     $('#profileAvatarFallback')?.classList.remove('hidden');
@@ -1082,18 +1198,22 @@ async function renderProfile(host) {
     e.preventDefault();
     const fd = new FormData(e.target);
     const body = Object.fromEntries(fd.entries());
+    if (removeAvatar) body.removeAvatar = true;
     if (!body.currentPassword) delete body.currentPassword;
     if (!body.newPassword) delete body.newPassword;
     try {
       const updated = await api('/api/profile', { method: 'PATCH', body: JSON.stringify(body) });
-      user = { ...user, email: updated.email, fullName: updated.full_name, avatarUrl: updated.avatar_url || '' };
+      user = { ...user, email: updated.email || '', phone: updated.phone || '', fullName: updated.full_name, avatarUrl: updated.avatar_url || '' };
       updateAuthBtn();
+      keepCode();
       const dn = (user.fullName && user.fullName.trim()) ? user.fullName.trim() : user.email;
-      $('#dashUser').textContent = dn + (user.email ? ' · ' + user.email : '');
+      $('#dashUser').textContent = dn + (user.email || user.phone ? ' · ' + (user.email || user.phone) : '');
       if ($('#dashSideName')) $('#dashSideName').textContent = dn;
-      if ($('#dashSideEmail')) $('#dashSideEmail').textContent = user.email || '';
+      if ($('#dashSideEmail')) $('#dashSideEmail').textContent = user.email || user.phone || '';
       setUserAvatarUI(dn, user.avatarUrl);
-      toast('Profile updated');
+      toast(body.newPassword ? 'Password changed' : 'Profile updated');
+      e.target.currentPassword.value = '';
+      e.target.newPassword.value = '';
     } catch (err) { toast(err.message); }
   });
   $('#logoutBtn')?.addEventListener('click', async () => {
@@ -1113,21 +1233,23 @@ async function renderClients(host) {
     return;
   }
   host.innerHTML = `
+    <div id="resetCodeBox" class="reset-code-box hidden"></div>
     <div style="overflow-x:auto">
       <table class="dash-table">
-        <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Joined</th><th>ID</th></tr></thead>
+        <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Joined</th><th></th></tr></thead>
         <tbody>
           ${rows.map(c => `
             <tr>
               <td>${esc(c.full_name)}</td>
-              <td>${esc(c.email)}</td>
+              <td>${esc(c.email || '—')}</td>
               <td>${esc(c.phone || '—')}</td>
-              <td>${new Date(c.created_at).toLocaleDateString()}</td>
-              <td><small>${esc(c.id)}</small></td>
+              <td>${esc(new Date(c.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }))}</td>
+              <td><button type="button" class="btn btn-outline btn-sm" data-reset-code="${esc(c.id)}" data-name="${esc(c.full_name || c.email)}">Reset password</button></td>
             </tr>`).join('')}
         </tbody>
       </table>
     </div>`;
+  bindResetCodeButtons(host);
 }
 
 
@@ -1240,7 +1362,19 @@ function bindEvents() {
   
   $('#appHomeLogin')?.addEventListener('click', () => openAuth('login'));
   $('#appHomeSignup')?.addEventListener('click', () => openAuth('signup'));
-  $('#appHomeForgot')?.addEventListener('click', () => openAuth('forgot'));
+  // Install button (phone and computer)
+  let installEvent = null;
+  const installBtn = $('#installBtn');
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const isApple = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  if (isApple && !installed) installBtn?.classList.remove('hidden');
+  window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; installBtn?.classList.remove('hidden'); });
+  window.addEventListener('appinstalled', () => installBtn?.classList.add('hidden'));
+  installBtn?.addEventListener('click', async () => {
+    if (installEvent) { installEvent.prompt(); await installEvent.userChoice; installEvent = null; installBtn.classList.add('hidden'); }
+    else toast('On iPhone: tap Share, then Add to Home Screen');
+  });
+  $('#appHomeForgot')?.addEventListener('click', () => openReset(''));
   $('#appHomeTerms')?.addEventListener('click', () => $('#termsModal')?.classList.remove('hidden'));
   $('#termsClose')?.addEventListener('click', () => $('#termsModal')?.classList.add('hidden'));
   $('#termsOk')?.addEventListener('click', () => $('#termsModal')?.classList.add('hidden'));
@@ -1252,6 +1386,8 @@ function bindEvents() {
     user = null;
     updateAuthBtn();
     closeDash();
+    setAppMode('app');
+    $('#bookingForm').reset();
     toast('Signed out');
   });
   $('#dashBurger')?.addEventListener('click', () => {
@@ -1267,25 +1403,32 @@ function bindEvents() {
   $('#successDone')?.addEventListener('click', () => $('#successModal').classList.add('hidden'));
 
   $$('.auth-tab').forEach(b => b.addEventListener('click', () => switchAuthTab(b.dataset.tab)));
-  $('#forgotBtn')?.addEventListener('click', () => switchAuthTab('forgot'));
+  $('#forgotBtn')?.addEventListener('click', () => openReset($('#loginForm').login.value.trim()));
+  $('#haveCodeBtn')?.addEventListener('click', () => {
+    openReset($('#forgotForm').login.value.trim());
+  });
+  $('#noCodeBtn')?.addEventListener('click', () => { $('#forgotForm').login.value = $('#resetForm').login.value; feedback($('#forgotFeedback'), ''); switchAuthTab('forgot'); });
   $('#backToLogin')?.addEventListener('click', () => switchAuthTab('login'));
 
   $('#loginForm')?.addEventListener('submit', async e => {
     e.preventDefault();
     const fb = $('#loginFeedback');
+    const hint = $('#recoverHint');
     feedback(fb, '');
+    hint.classList.add('hidden');
+    const login = e.target.login.value.trim();
     try {
-      const d = await api('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email: e.target.email.value, password: e.target.password.value })
-      });
-      user = { id: d.id, email: d.email, role: d.role, fullName: d.fullName };
-      updateAuthBtn();
-      closeAuth();
-      toast(`Welcome, ${d.fullName || d.email}`);
-      setAppMode('app');
-      openDash();
-    } catch (err) { feedback(fb, err.message, true); }
+      const d = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ login, password: e.target.password.value }) });
+      e.target.reset();
+      signedIn(d);
+      toast(`Welcome, ${d.fullName || 'back'}`);
+    } catch (err) {
+      feedback(fb, err.message, true);
+      hint.textContent = savedCode(login)
+        ? 'Forgot your password? Your recovery code is saved on this device. Tap here.'
+        : 'Forgot your password? Tap here to use your recovery code.';
+      hint.classList.remove('hidden');
+    }
   });
 
   $('#signupForm')?.addEventListener('submit', async e => {
@@ -1302,11 +1445,9 @@ function bindEvents() {
           password: e.target.password.value
         })
       });
-      user = { id: d.id, email: d.email, role: d.role, fullName: d.fullName };
-      updateAuthBtn();
-      closeAuth();
-      toast('Account created!');
-      openDash();
+      e.target.reset();
+      signedIn(d);
+      showCode(d.recoveryCode, true);
     } catch (err) { feedback(fb, err.message, true); }
   });
 
@@ -1315,17 +1456,10 @@ function bindEvents() {
     const fb = $('#forgotFeedback');
     feedback(fb, '');
     try {
-      const d = await api('/api/auth/forgot-password', {
-        method: 'POST',
-        body: JSON.stringify({ email: e.target.email.value })
-      });
-      if (d.resetToken) {
-        feedback(fb, `Token (dev only): ${d.resetToken}`, false);
-        switchAuthTab('reset');
-        $('#resetForm [name=token]').value = d.resetToken;
-      } else {
-        feedback(fb, d.message || 'If that email exists, a reset was sent.', false);
-      }
+      const d = await api('/api/auth/forgot-password', { method: 'POST', body: JSON.stringify({ login: e.target.login.value }) });
+      feedback(fb, d.message, false);
+      const wa = $('#forgotWhatsapp');
+      if (wa && d.whatsapp) { wa.href = d.whatsapp; wa.classList.remove('hidden'); }
     } catch (err) { feedback(fb, err.message, true); }
   });
 
@@ -1334,13 +1468,49 @@ function bindEvents() {
     const fb = $('#resetFeedback');
     feedback(fb, '');
     try {
-      await api('/api/auth/reset-password', {
+      const d = await api('/api/auth/reset-password', {
         method: 'POST',
-        body: JSON.stringify({ token: e.target.token.value, password: e.target.password.value })
+        body: JSON.stringify({ login: e.target.login.value, code: e.target.code.value, password: e.target.password.value })
       });
-      feedback(fb, 'Password updated. You can sign in now.', false);
-      setTimeout(() => switchAuthTab('login'), 1500);
+      e.target.reset();
+      signedIn(d);
+      if (d.newCode) showCode(d.recoveryCode, true);
+      toast('New password saved');
     } catch (err) { feedback(fb, err.message, true); }
+  });
+  $('#recoverHint')?.addEventListener('click', () => openReset($('#loginForm').login.value.trim()));
+  $('#resetForm').login.addEventListener('change', e => fillSavedCode(e.target.value));
+  $('#forgetDevice')?.addEventListener('click', () => {
+    removeSaved($('#resetForm').login.value);
+    $('#resetForm').reset();
+    fillSavedCode('');
+    toast('Removed from this device');
+  });
+
+  $('#dashCode')?.addEventListener('click', async () => {
+    try { showCode((await api('/api/recovery-code')).recoveryCode, false); } catch (e) { toast(e.message); }
+  });
+  $('#codeCheck')?.addEventListener('change', e => { $('#codeDone').disabled = !e.target.checked; });
+  $('#codeDone')?.addEventListener('click', () => $('#codeModal').classList.add('hidden'));
+  $('#codeCopy')?.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText($('#myCode').textContent); toast('Copied'); }
+    catch { toast('Hold your finger on the code to copy it'); }
+  });
+  $('#codeDownload')?.addEventListener('click', () => {
+    const text = `${config.name}\r\nRecovery code: ${$('#myCode').textContent}\r\nLogin: ${user?.phone || user?.email || ''}\r\nWebsite: ${location.origin}\r\nKeep this private.\r\n`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+    a.download = 'recovery-code.txt';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  });
+  $('#codeNew')?.addEventListener('click', async () => {
+    if (!confirm('Make a new recovery code? The old one will stop working.')) return;
+    try {
+      const d = await api('/api/recovery-code/new', { method: 'POST' });
+      rememberCode(d.recoveryCode);
+      showCode(d.recoveryCode, true);
+    } catch (e) { toast(e.message); }
   });
 
   $('#bookingForm')?.addEventListener('submit', submitBooking);
@@ -1442,11 +1612,6 @@ function bindGalleryCardActions(root) {
       openMediaLightbox(el.getAttribute('data-open-media'), el.getAttribute('data-media-type') === 'video', el.getAttribute('data-title') || '');
     };
     el.addEventListener('click', open);
-    el.addEventListener('touchend', e => {
-      // avoid double-fire with click on some phones
-      if (e.cancelable) e.preventDefault();
-      open(e);
-    }, { passive: false });
   });
   root.querySelectorAll('.gal-like').forEach(btn => {
     btn.addEventListener('click', async e => {
@@ -1601,13 +1766,11 @@ checkAuth()
       el.textContent = logoInitials(config.name || 'P');
       el.dataset.style = config.logoStyle || 'gradient';
     });
-    let mode = 'app';
-    try { mode = sessionStorage.getItem('pinnacle_mode') || 'app'; } catch {}
     if (user) {
       setAppMode('app');
       openDash();
     } else {
-      setAppMode(mode === 'website' ? 'website' : 'app');
+      setAppMode('app'); // login / create account comes first
     }
   })
   .then(() => { if ($('#bookingService')?.value) loadSlots(); })

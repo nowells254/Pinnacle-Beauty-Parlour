@@ -7,11 +7,12 @@
   <meta name="description" content="Book beauty and hair appointments with Pinnacle BeautyParlour.">
   <title>Pinnacle BeautyParlour</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css">
-  <script defer src="/app.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=33">
+  <script defer src="/app.js?v=33"></script>
 </head>
 <body class="mode-app">
   <!-- APP HOME: login / create account only -->
@@ -25,8 +26,9 @@
       <div class="app-home-actions">
         <button type="button" class="btn btn-primary btn-lg" id="appHomeLogin">Log in</button>
         <button type="button" class="btn btn-outline btn-lg" id="appHomeSignup">Create account</button>
+        <button type="button" class="btn btn-outline btn-lg hidden" id="installBtn">⬇ Install the app</button>
       </div>
-      <p class="app-home-hint">Clients book and chat here. Staff manage bookings from the dashboard.</p>
+      <p class="app-home-hint">Create your free account to see services, prices and book your appointment.</p>
       <div class="app-home-links">
         <button type="button" class="text-link" id="appHomeForgot">Forgot password?</button>
         <span class="app-home-dot">·</span>
@@ -186,36 +188,60 @@
       </div>
       <form id="loginForm" class="auth-form">
         <h2>Welcome back</h2>
-        <label>Email<input type="email" name="email" required placeholder="you@email.com"></label>
-        <label>Password<input type="password" name="password" required minlength="8" placeholder="••••••••"></label>
+        <label>Phone number or email<input name="login" required autocomplete="username" placeholder="07XX XXX XXX"></label>
+        <label>Password<input type="password" name="password" required autocomplete="current-password" placeholder="••••••••"></label>
         <div id="loginFeedback" class="feedback"></div>
+        <button type="button" class="recover-hint hidden" id="recoverHint"></button>
         <button type="submit" class="btn btn-primary btn-block">Sign in</button>
         <button type="button" class="text-link" id="forgotBtn">Forgot password?</button>
       </form>
       <form id="signupForm" class="auth-form hidden">
         <h2>Create your account</h2>
         <label>Full name<input name="fullName" required maxlength="100" placeholder="Your name"></label>
-        <label>Email<input type="email" name="email" required placeholder="you@email.com"></label>
-        <label>Phone<input name="phone" maxlength="20" placeholder="07XX XXX XXX"></label>
-        <label>Password<input type="password" name="password" required minlength="8" placeholder="At least 8 characters"></label>
+        <label>Phone number<input type="tel" name="phone" required maxlength="20" autocomplete="tel" placeholder="07XX XXX XXX"></label>
+        <label>Password<input type="password" name="password" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label>
+        <label>Email (optional)<input type="email" name="email" placeholder="you@email.com"></label>
         <div id="signupFeedback" class="feedback"></div>
         <button type="submit" class="btn btn-primary btn-block">Create account</button>
       </form>
-      <form id="forgotForm" class="auth-form hidden">
-        <h2>Reset password</h2>
-        <p class="muted">Enter your email. We'll generate a reset token.</p>
-        <label>Email<input type="email" name="email" required placeholder="you@email.com"></label>
-        <div id="forgotFeedback" class="feedback"></div>
-        <button type="submit" class="btn btn-primary btn-block">Send reset</button>
+      <form id="resetForm" class="auth-form hidden">
+        <h2>Forgot password</h2>
+        <p class="found-code hidden" id="foundCode">✓ We found your recovery code on this device. Just type a new password.</p>
+        <label>Phone number or email<input name="login" required placeholder="07XX XXX XXX"></label>
+        <label>Recovery code<input name="code" required maxlength="20" autocomplete="off" autocapitalize="characters" placeholder="XXXXX-XXXXX"></label>
+        <label>New password<input type="password" name="password" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label>
+        <div id="resetFeedback" class="feedback"></div>
+        <button type="submit" class="btn btn-primary btn-block">Save password and log in</button>
+        <button type="button" class="text-link" id="noCodeBtn">I don't have my code</button>
+        <button type="button" class="text-link hidden" id="forgetDevice">Not your device? Remove the saved code</button>
         <button type="button" class="text-link" id="backToLogin">← Back to sign in</button>
       </form>
-      <form id="resetForm" class="auth-form hidden">
-        <h2>Set new password</h2>
-        <label>Reset token<input name="token" required placeholder="Paste the token here"></label>
-        <label>New password<input type="password" name="password" required minlength="8"></label>
-        <div id="resetFeedback" class="feedback"></div>
-        <button type="submit" class="btn btn-primary btn-block">Update password</button>
+      <form id="forgotForm" class="auth-form hidden">
+        <h2>Ask the salon</h2>
+        <p class="muted">The salon will check it is you and give you a one-time code.</p>
+        <label>Phone number or email<input name="login" required placeholder="07XX XXX XXX"></label>
+        <div id="forgotFeedback" class="feedback"></div>
+        <button type="submit" class="btn btn-primary btn-block">Ask the salon for a code</button>
+        <a class="btn btn-outline btn-block hidden" id="forgotWhatsapp" target="_blank" rel="noopener">Message the salon on WhatsApp</a>
+        <button type="button" class="text-link" id="haveCodeBtn">← I have a code</button>
       </form>
+    </div>
+  </div>
+
+  <!-- Recovery code -->
+  <div id="codeModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2>Your recovery code</h2>
+      <div class="big-code" id="myCode">…</div>
+      <p>If you forget your password, this code lets you make a new one. No email or SMS is needed.</p>
+      <p class="muted" id="codeSavedNote">It is saved on this device. Also take a screenshot, in case you lose or change your phone. Don't share it with anyone.</p>
+      <div class="code-actions">
+        <button type="button" class="btn btn-outline btn-sm" id="codeCopy">Copy</button>
+        <button type="button" class="btn btn-outline btn-sm" id="codeDownload">Save as a file</button>
+      </div>
+      <label class="code-check" id="codeCheckRow"><input type="checkbox" id="codeCheck"> I have saved my recovery code</label>
+      <button type="button" class="btn btn-primary btn-block" id="codeDone">Continue</button>
+      <button type="button" class="text-link" id="codeNew">Someone saw my code. Make a new one</button>
     </div>
   </div>
 
@@ -240,6 +266,7 @@
         </div>
       </button>
       <nav class="dash-nav" id="dashTabs"></nav>
+      <button type="button" class="dash-code-btn" id="dashCode">🔑 My recovery code</button>
     </aside>
     <section class="dash-main">
       <header class="dash-topbar">

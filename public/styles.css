@@ -591,3 +591,23 @@ input[type=file] {
 
 .svc-by-cat { display: grid; gap: 12px; max-height: 280px; overflow-y: auto; }
 .svc-group strong { display: block; font-size: .8rem; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: .04em; }
+
+/* Stage 2 */
+.btn-wa { display: inline-block; background: #e3f6ea; color: #14683a; text-decoration: none; }
+.reset-code-box { margin: 0 0 18px; padding: 16px; border: 2px solid var(--rose); border-radius: 12px; }
+.reset-code-box p { margin: 8px 0 0; font-size: .9rem; }
+.reset-code { font-family: monospace; font-size: 1.35rem; letter-spacing: 1px; user-select: all; }
+#forgotWhatsapp { text-align: center; }
+.auth-form .text-link { border: 0; background: none; cursor: pointer; padding: 8px; text-align: center; }
+.recover-hint, .found-code { width: 100%; margin: 0; padding: 12px; border: 0; border-radius: 10px; font: inherit; font-size: .9rem; font-weight: 600; text-align: left; }
+.recover-hint { background: #fff4d6; color: #6b4a00; cursor: pointer; }
+.found-code { background: #e3f6ea; color: #14683a; }
+.big-code { margin: 14px 0; padding: 16px 8px; border: 2px dashed var(--rose); border-radius: 12px; font: 700 1.6rem monospace; letter-spacing: 2px; text-align: center; user-select: all; }
+.code-actions { display: flex; gap: 8px; margin: 12px 0; }
+.code-check { display: flex !important; flex-direction: row !important; align-items: center; gap: 10px; margin: 14px 0; font-weight: 600; }
+.code-check input { width: 20px !important; height: 20px; flex: none; }
+#codeDone:disabled { opacity: .45; cursor: not-allowed; }
+#codeNew { display: block; margin: 10px auto 0; border: 0; background: none; cursor: pointer; }
+#codeModal { z-index: 90; }
+@media (max-width: 900px) { .dash-sidebar:not(.nav-open) .dash-code-btn { display: none; } }
+.dash-code-btn { margin: 10px 12px; padding: 10px; border: 1px solid rgba(255,255,255,.25); border-radius: 10px; background: none; color: inherit; font: inherit; font-size: .85rem; cursor: pointer; }
