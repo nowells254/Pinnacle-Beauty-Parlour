@@ -74,6 +74,35 @@ const upload = multer({
     else cb(new Error('Only photos and videos are allowed'));
   }
 });
+// The installed app takes its name, colour and icon from the owner's settings
+const THEME_MAIN = { emerald: '#0F4A3A', sage: '#4A5F45', plum: '#43203A', navy: '#1E2F52', charcoal: '#2A2A2D' };
+app.get('/manifest.webmanifest', (req, res, next) => {
+  Promise.all([
+    pool.query("SELECT key,value FROM salon_settings WHERE key IN ('salon_name','business_type','theme_client')"),
+    pool.query("SELECT MAX(updated_at) AS v FROM brand_files WHERE key LIKE 'icon-%'")
+  ]).then(([r, f]) => {
+    const s = Object.fromEntries(r.rows.map(x => [x.key, x.value]));
+    const name = s.salon_name || salon.name;
+    const main = THEME_MAIN[s.theme_client] || (/^#[0-9a-f]{6}$/i.test(s.theme_client || '') ? s.theme_client : THEME_MAIN.emerald);
+    const v = f.rows[0].v ? new Date(f.rows[0].v).getTime() : 40;
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(JSON.stringify({
+      id: '/', name, short_name: name.length > 14 ? (name.split(/\s+/).slice(0, 2).join(' ').length <= 14 ? name.split(/\s+/).slice(0, 2).join(' ') : name.split(/\s+/)[0]) : name,
+      description: `${name}: ${s.business_type || 'Beauty Salon'}. Book, chat and see your visits.`,
+      start_url: '/', scope: '/', display: 'standalone', background_color: main, theme_color: main,
+      icons: ['192', '512'].map(z => ({ src: `/icon-${z}.png?v=${v}`, sizes: `${z}x${z}`, type: 'image/png', purpose: 'any maskable' }))
+    }));
+  }).catch(next);
+});
+app.get(['/icon-192.png', '/icon-512.png'], (req, res, next) => {
+  pool.query('SELECT data, mime FROM brand_files WHERE key=$1', [req.path.slice(1, -4)]).then(r => {
+    if (!r.rowCount) return next();
+    res.setHeader('Content-Type', r.rows[0].mime);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(r.rows[0].data);
+  }).catch(next);
+});
 app.use(express.static(path.join(__dirname, 'public'), {
   etag: true,
   setHeaders: (res, file) => {
@@ -491,6 +520,15 @@ async function initDb() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS brand_files (
+      key TEXT PRIMARY KEY,
+      mime TEXT NOT NULL,
+      data BYTEA NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query('CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages(from_user_id, to_user_id, created_at DESC)');
+
   for (const s of defaultServices) {
     await pool.query(
       'INSERT INTO services(id,category,name,description,price,duration,icon,active) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO NOTHING',
@@ -511,7 +549,10 @@ async function initDb() {
     ['color_accent', '#b86e82'],
     ['color_cream', '#fffaf6'],
     ['logo_style', 'gradient'],
-    ['theme_mode', 'light']
+    ['theme_mode', 'light'],
+    ['theme_client', 'emerald'],
+    ['theme_dash', 'navy'],
+    ['theme_special', 'plum']
   ];
   for (const [k, v] of settings) {
     await pool.query('INSERT INTO salon_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING', [k, v]);
@@ -560,11 +601,12 @@ const forgotLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardH
 const signupLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 40, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many sign-up attempts. Try again later.' } });
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '3.3' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '4.0' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
-  const r = await pool.query("SELECT key,value FROM salon_settings WHERE key IN ('salon_name','whatsapp','currency','timeZone','business_type','tagline','opening_time','closing_time','color_primary','color_accent','color_cream','logo_style','theme_mode')");
+  const r = await pool.query("SELECT key,value FROM salon_settings WHERE key IN ('salon_name','whatsapp','currency','timeZone','business_type','tagline','opening_time','closing_time','color_primary','color_accent','color_cream','logo_style','theme_mode','theme_client','theme_dash','theme_special','closed_days')");
+  const logo = await pool.query("SELECT updated_at FROM brand_files WHERE key='logo'");
   const s = Object.fromEntries(r.rows.map(x => [x.key, x.value]));
   res.json({
     name: s.salon_name || salon.name,
@@ -579,7 +621,11 @@ app.get('/api/config', asyncRoute(async (req, res) => {
     colorAccent: s.color_accent || '#b86e82',
     colorCream: s.color_cream || '#fffaf6',
     logoStyle: s.logo_style || 'gradient',
-    themeMode: s.theme_mode || 'light'
+    themeClient: s.theme_client || 'emerald',
+    themeDash: s.theme_dash || 'navy',
+    themeSpecial: s.theme_special || 'plum',
+    closedDays: s.closed_days ?? '',
+    logoUrl: logo.rowCount ? '/api/logo?v=' + new Date(logo.rows[0].updated_at).getTime() : ''
   });
 }));
 
@@ -917,7 +963,8 @@ app.get('/api/messages/conversations', requireAuth, asyncRoute(async (req, res) 
       lastMessage: last.rows[0]?.body || '',
       lastAt: last.rows[0]?.created_at || null,
       unread: unread.rows[0].c,
-      online: isOnline(a.id)
+      online: isOnline(a.id),
+      typing: isTypingTo(a.id, req.user.id)
     }]);
   }
 
@@ -929,7 +976,7 @@ app.get('/api/messages/conversations', requireAuth, asyncRoute(async (req, res) 
     )
     SELECT p.peer_id AS user_id,
            u.full_name AS name,
-           u.email,
+           u.email, u.phone, u.avatar_url,
            (SELECT body FROM messages m2
             WHERE (m2.from_user_id=$1 AND m2.to_user_id=p.peer_id)
                OR (m2.from_user_id=p.peer_id AND m2.to_user_id=$1)
@@ -950,6 +997,9 @@ app.get('/api/messages/conversations', requireAuth, asyncRoute(async (req, res) 
     userId: row.user_id,
     name: row.name || 'Client',
     email: row.email,
+    phone: row.phone,
+    avatarUrl: row.avatar_url || '',
+    typing: isTypingTo(row.user_id, req.user.id),
     lastMessage: row.last_message || '',
     lastAt: row.last_at,
     unread: row.unread || 0,
@@ -961,13 +1011,14 @@ app.get('/api/messages/thread/:peerId', requireAuth, asyncRoute(async (req, res)
   touchPresence(req.user.id);
   const peerId = cleanText(req.params.peerId, 30);
   const r = await pool.query(`
-    SELECT m.*, u.full_name AS from_name
-    FROM messages m
-    LEFT JOIN users u ON u.id = m.from_user_id
-    WHERE (m.from_user_id=$1 AND m.to_user_id=$2)
-       OR (m.from_user_id=$2 AND m.to_user_id=$1)
-    ORDER BY m.created_at ASC
-    LIMIT 200
+    SELECT * FROM (
+      SELECT m.id, m.body, m.from_user_id, m.created_at, m.read
+      FROM messages m
+      WHERE (m.from_user_id=$1 AND m.to_user_id=$2)
+         OR (m.from_user_id=$2 AND m.to_user_id=$1)
+      ORDER BY m.created_at DESC
+      LIMIT 200
+    ) newest ORDER BY created_at ASC
   `, [req.user.id, peerId]);
   await pool.query(
     `UPDATE messages SET read=TRUE WHERE to_user_id=$1 AND from_user_id=$2 AND read=FALSE`,
@@ -1140,7 +1191,7 @@ app.get('/api/admin/settings', requireAdmin, asyncRoute(async (req, res) => {
 }));
 
 app.patch('/api/admin/settings', requireAdmin, asyncRoute(async (req, res) => {
-const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot_interval', 'closed_days', 'business_type', 'tagline', 'color_primary', 'color_accent', 'color_cream', 'logo_style', 'theme_mode'];
+const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot_interval', 'closed_days', 'business_type', 'tagline', 'color_primary', 'color_accent', 'color_cream', 'logo_style', 'theme_mode', 'theme_client', 'theme_dash', 'theme_special'];
   const updates = [];
   for (const k of allowed) {
     if (req.body[k] === undefined) continue;
@@ -1149,6 +1200,8 @@ const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot
     if (['opening_time', 'closing_time'].includes(k) && !validTime(v)) return res.status(400).json({ error: 'Times must be HH:MM.' });
     if (k === 'slot_interval' && (!Number.isInteger(Number(v)) || Number(v) < 5 || Number(v) > 120)) return res.status(400).json({ error: 'Slot interval must be 5–120 minutes.' });
     if (k === 'closed_days' && !/^(?:[0-6](?:,[0-6])*)?$/.test(v)) return res.status(400).json({ error: 'Closed days must be 0-6 comma-separated.' });
+    if (k.startsWith('theme_') && k !== 'theme_mode' && !THEME_MAIN[v] && !/^#[0-9a-f]{6}$/i.test(v)) return res.status(400).json({ error: 'Choose one of the colours.' });
+    if (k === 'salon_name' && v.length > 60) return res.status(400).json({ error: 'Business name is too long (60 letters at most).' });
     if (k === 'salon_name' && v.trim().length < 2) return res.status(400).json({ error: 'Salon name too short.' });
     updates.push([k, v]);
   }
@@ -1164,9 +1217,35 @@ const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot
   res.json(Object.fromEntries(r.rows.map(x => [x.key, x.value])));
 }));
 
+// Logo picture and app icons
+app.get('/api/logo', asyncRoute(async (req, res) => {
+  const r = await pool.query("SELECT data, mime FROM brand_files WHERE key='logo'");
+  if (!r.rowCount) return res.status(404).end();
+  res.setHeader('Content-Type', r.rows[0].mime);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(r.rows[0].data);
+}));
+app.post('/api/admin/brand/:key', requireAdmin, uploadMiddleware, asyncRoute(async (req, res) => {
+  const key = cleanText(req.params.key, 20);
+  if (!['logo', 'icon-192', 'icon-512'].includes(key)) return res.status(404).json({ error: 'Not found.' });
+  if (!req.file || req.file.mimetype !== 'image/png') return res.status(400).json({ error: 'Choose a picture.' });
+  if (req.file.size > 2 * 1024 * 1024) return res.status(400).json({ error: 'That picture is too large.' });
+  await pool.query('INSERT INTO brand_files(key,mime,data) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET mime=EXCLUDED.mime, data=EXCLUDED.data, updated_at=NOW()', [key, 'image/png', req.file.buffer]);
+  res.json({ ok: true });
+}));
+app.delete('/api/admin/brand/logo', requireAdmin, asyncRoute(async (req, res) => {
+  await pool.query("DELETE FROM brand_files WHERE key='logo'");
+  res.json({ ok: true });
+}));
+
 app.get('/api/admin/clients', requireAdmin, asyncRoute(async (req, res) => {
-  const r = await pool.query("SELECT id,email,full_name,phone,created_at FROM users WHERE role='client' ORDER BY created_at DESC LIMIT 100");
-  res.json(r.rows);
+  const r = await pool.query(`SELECT u.id,u.email,u.full_name,u.phone,u.avatar_url,u.created_at,
+      COUNT(b.id) FILTER (WHERE b.status='Completed')::int AS visits,
+      COALESCE(SUM(b.price) FILTER (WHERE b.status='Completed'),0)::int AS spent,
+      MAX(b.appointment_date) FILTER (WHERE b.status='Completed') AS last_visit
+    FROM users u LEFT JOIN bookings b ON b.user_id=u.id
+    WHERE u.role='client' GROUP BY u.id ORDER BY u.created_at DESC LIMIT 1000`);
+  res.json(r.rows.map(c => ({ ...c, whatsapp: c.phone ? 'https://wa.me/' + waNumber(c.phone) : '' })));
 }));
 
 // —— Client cancel own booking ——
@@ -1542,5 +1621,5 @@ app.use((err, req, res, next) => {
 });
 
 initDb()
-  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`Pinnacle BeautyParlour v3 listening on ${PORT}`)))
+  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`Pinnacle BeautyParlour v4 listening on ${PORT}`)))
   .catch(err => { console.error('Startup failed:', err); process.exit(1); });
