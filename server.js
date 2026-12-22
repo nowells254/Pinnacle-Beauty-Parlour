@@ -178,6 +178,38 @@ function requireAdmin(req, res, next) {
     next();
   }).catch(next);
 }
+// Today's date and the minutes since midnight, in the salon's own time zone
+function salonNow() {
+  const x = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: salon.timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map(p => [p.type, p.value]));
+  return { today: `${x.year}-${x.month}-${x.day}`, mins: Number(x.hour) * 60 + Number(x.minute) };
+}
+const toMins = t => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
+const toTime = n => String(Math.floor(n / 60)).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0');
+async function hoursSettings(q) {
+  const r = await q.query("SELECT key,value FROM salon_settings WHERE key IN ('opening_time','closing_time','slot_interval','closed_days','clients_at_once','whatsapp')");
+  const s = Object.fromEntries(r.rows.map(x => [x.key, x.value]));
+  return {
+    open: toMins(s.opening_time || '09:00'), close: toMins(s.closing_time || '18:00'), step: Math.max(5, Number(s.slot_interval) || 30),
+    closed: (s.closed_days || '').split(',').filter(Boolean).map(Number), limit: Math.max(0, Number(s.clients_at_once) || 0), whatsapp: s.whatsapp || ''
+  };
+}
+// The one place that decides which times a client can choose. Both the page and the booking itself use it.
+function freeTimes(date, minutes, h, booked, now) {
+  if (date < now.today) return { closed: false, slots: [] };
+  if (h.closed.includes(new Date(`${date}T12:00:00Z`).getUTCDay())) return { closed: true, slots: [] };
+  const last = Math.max(h.open, h.close - minutes); // work longer than the whole day can still start at opening
+  const slots = [];
+  for (let t = h.open; t <= last; t += h.step) {
+    if (date === now.today && t <= now.mins) continue;
+    if (h.limit) {
+      const near = booked.map(b => { const a = toMins(b.time); return [a, a + Number(b.duration)]; }).filter(([a, z]) => t < z && a < t + minutes);
+      // the busiest moment of the visit is always when somebody arrives
+      if ([t, ...near.map(x => x[0]).filter(a => a > t)].some(m => near.filter(([a, z]) => a <= m && m < z).length >= h.limit)) continue;
+    }
+    slots.push(toTime(t));
+  }
+  return { closed: false, slots };
+}
 function niceDate(d) {
   return new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${String(d).slice(0, 10)}T00:00:00Z`));
 }
@@ -527,6 +559,32 @@ async function initDb() {
       data BYTEA NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
+  // Offers and news
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS posts (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL CHECK (kind IN ('offer','news')),
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      service_id TEXT,
+      offer_price INTEGER,
+      starts_on DATE NOT NULL,
+      ends_on DATE,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      image_data BYTEA,
+      image_mime TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS post_views (
+      post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (post_id, user_id)
+    )`);
+  await pool.query('ALTER TABLE bookings ADD COLUMN IF NOT EXISTS full_price INTEGER');
+  await pool.query('ALTER TABLE bookings ADD COLUMN IF NOT EXISTS offer_id TEXT');
   await pool.query('CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages(from_user_id, to_user_id, created_at DESC)');
 
   for (const s of defaultServices) {
@@ -542,6 +600,7 @@ async function initDb() {
     ['opening_time', '09:00'],
     ['closing_time', '18:00'],
     ['slot_interval', '30'],
+    ['clients_at_once', '0'], // 0 = no limit
     ['closed_days', '0'],
     ['business_type', 'Beauty Salon'],
     ['tagline', 'Beauty, beautifully done.'],
@@ -601,7 +660,7 @@ const forgotLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardH
 const signupLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 40, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many sign-up attempts. Try again later.' } });
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '4.0' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '4.1' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
@@ -629,9 +688,20 @@ app.get('/api/config', asyncRoute(async (req, res) => {
   });
 }));
 
-app.get('/api/services', asyncRoute(async (req, res) => {
+// ---- Offers: the best price that is running today for each service ----
+const POST_LIVE = 'p.active AND p.starts_on <= $1::date AND (p.ends_on IS NULL OR p.ends_on >= $1::date)';
+async function liveOffers(q, today) {
+  const r = await q.query(`SELECT DISTINCT ON (p.service_id) p.service_id, p.id, p.offer_price, p.ends_on
+    FROM posts p JOIN services s ON s.id = p.service_id
+    WHERE p.kind='offer' AND p.offer_price IS NOT NULL AND p.offer_price < s.price AND ${POST_LIVE}
+    ORDER BY p.service_id, p.offer_price, p.created_at`, [today]);
+  return new Map(r.rows.map(x => [x.service_id, x]));
+}
+app.get('/api/services', optionalAuth, asyncRoute(async (req, res) => {
   const r = await pool.query('SELECT id,category,name,description,price,duration,icon FROM services WHERE active=TRUE ORDER BY category,name');
-  res.json(r.rows);
+  if (!req.user) return res.json(r.rows); // offers are for people with an account
+  const offers = await liveOffers(pool, salonNow().today);
+  res.json(r.rows.map(s => { const o = offers.get(s.id); return o ? { ...s, offer_price: o.offer_price, offer_ends: o.ends_on } : s; }));
 }));
 
 app.get('/api/settings', asyncRoute(async (req, res) => {
@@ -813,13 +883,10 @@ app.post('/api/bookings', requireAuth, bookingLimiter, asyncRoute(async (req, re
   const userId = req.user.role !== 'admin' ? req.user.id : null;
   if (name.length < 2) return res.status(400).json({ error: 'Enter your full name.' });
   if (!/^\+?[0-9]{9,15}$/.test(phone)) return res.status(400).json({ error: 'Enter a valid phone number.' });
-  const todayParts = new Intl.DateTimeFormat('en-CA', { timeZone: salon.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
-  const todayObj = Object.fromEntries(todayParts.map(x => [x.type, x.value]));
-  const today = `${todayObj.year}-${todayObj.month}-${todayObj.day}`;
-  const nowParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: salon.timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map(x => [x.type, x.value]));
-  if (!validDate(date) || date < today) return res.status(400).json({ error: 'Choose a valid future date.' });
+  const now = salonNow();
+  if (!validDate(date) || date < now.today) return res.status(400).json({ error: 'Choose a valid future date.' });
   if (!validTime(time)) return res.status(400).json({ error: 'Choose a valid appointment time.' });
-  if (date === today && time <= `${nowParts.hour}:${nowParts.minute}`) return res.status(400).json({ error: 'Choose a time later than now.' });
+  if (date === now.today && toMins(time) <= now.mins) return res.status(400).json({ error: 'Choose a time later than now.' });
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -827,23 +894,21 @@ app.post('/api/bookings', requireAuth, bookingLimiter, asyncRoute(async (req, re
     const sr = await client.query('SELECT id,name,price,duration FROM services WHERE id=$1 AND active=TRUE', [serviceId]);
     if (!sr.rowCount) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'That service is no longer available.' }); }
     const svc = sr.rows[0];
-    const setR = await client.query("SELECT key,value FROM salon_settings WHERE key IN ('opening_time','closing_time','closed_days','slot_interval','whatsapp')");
-    const sets = Object.fromEntries(setR.rows.map(x => [x.key, x.value]));
-    const day = new Date(`${date}T12:00:00Z`).getUTCDay();
-    const closed = (sets.closed_days || '').split(',').map(Number).filter(n => !Number.isNaN(n));
-    if (closed.includes(day)) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'The salon is closed on this day.' }); }
-    const toMins = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
-    const start = toMins(time);
-    const open = toMins(sets.opening_time || '09:00');
-    const close = toMins(sets.closing_time || '18:00');
-    if (start < open || start + Number(svc.duration) > close) { await client.query('ROLLBACK'); return res.status(400).json({ error: `Choose a time between ${sets.opening_time || '09:00'} and ${sets.closing_time || '18:00'}.` }); }
-    if ((start - open) % Math.max(5, Number(sets.slot_interval) || 30) !== 0) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Choose a listed appointment time.' }); }
-    const overlap = await client.query(`SELECT id FROM bookings WHERE appointment_date=$1 AND status IN ('Requested','Confirmed') AND (appointment_time, appointment_time + (duration * INTERVAL '1 minute')) OVERLAPS ($2::time, $2::time + ($3 * INTERVAL '1 minute')) LIMIT 1`, [date, time, svc.duration]);
-    if (overlap.rowCount) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'That time has just been taken. Please choose another slot.' }); }
+    const stop = async (code, error, extra = {}) => { await client.query('ROLLBACK'); res.status(code).json({ error, ...extra }); };
+    const hours = await hoursSettings(client);
+    const booked = await client.query("SELECT user_id, service_id, appointment_time::text AS time, duration FROM bookings WHERE appointment_date=$1 AND status IN ('Requested','Confirmed')", [date]);
+    if (userId && booked.rows.some(b => b.user_id === userId && b.service_id === svc.id && b.time.slice(0, 5) === time)) return stop(409, 'You already have this booking. See it under Bookings.');
+    const free = freeTimes(date, Number(svc.duration), hours, booked.rows, now);
+    if (free.closed) return stop(400, 'We are closed on this day. Choose another day.', { code: 'time' });
+    if (!free.slots.includes(time)) return stop(409, 'That time is not free any more. Please choose another time.', { code: 'time' });
+    const offer = (await liveOffers(client, now.today)).get(svc.id);
+    const price = offer ? offer.offer_price : svc.price;
+    // The client always pays the price that was on the screen
+    if (req.body.price !== undefined && Number(req.body.price) !== price) return stop(409, `The price is now ${salon.currency} ${Number(price).toLocaleString('en-KE')}. Please check it and book again.`, { code: 'price' });
     const id = 'PB-' + crypto.randomBytes(5).toString('hex').toUpperCase();
-    const inserted = await client.query(`INSERT INTO bookings(id,user_id,customer_name,phone,service_id,service_name,price,duration,appointment_date,appointment_time,notes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id,customer_name,phone,service_name,price,duration,appointment_date,appointment_time,notes,status,created_at`, [id, userId, name, phone, svc.id, svc.name, svc.price, svc.duration, date, time, notes]);
+    const inserted = await client.query(`INSERT INTO bookings(id,user_id,customer_name,phone,service_id,service_name,price,duration,appointment_date,appointment_time,notes,full_price,offer_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id,customer_name,phone,service_name,price,full_price,duration,appointment_date,appointment_time,notes,status,created_at`, [id, userId, name, phone, svc.id, svc.name, price, svc.duration, date, time, notes, offer ? svc.price : null, offer ? offer.id : null]);
     await client.query('COMMIT');
-    const whatsapp = sets.whatsapp || salon.whatsapp;
+    const whatsapp = hours.whatsapp || salon.whatsapp;
     res.status(201).json({
       message: 'Appointment request received. The salon will confirm with you.',
       booking: inserted.rows[0],
@@ -864,43 +929,29 @@ app.post('/api/bookings', requireAuth, bookingLimiter, asyncRoute(async (req, re
 
 app.get('/api/availability', asyncRoute(async (req, res) => {
   const date = cleanText(req.query.date, 10);
-  const serviceId = cleanText(req.query.service, 80);
   if (!validDate(date)) return res.status(400).json({ error: 'Choose a valid date.' });
-  const todayParts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: salon.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(x => [x.type, x.value]));
-  const today = `${todayParts.year}-${todayParts.month}-${todayParts.day}`;
-  if (date < today) return res.json({ slots: [], closed: false });
-  const sr = await pool.query('SELECT duration FROM services WHERE id=$1 AND active=TRUE', [serviceId]);
+  const sr = await pool.query('SELECT duration FROM services WHERE id=$1 AND active=TRUE', [cleanText(req.query.service, 80)]);
   if (!sr.rowCount) return res.status(400).json({ error: 'Choose a service.' });
-  const rr = await pool.query("SELECT key,value FROM salon_settings WHERE key IN ('opening_time','closing_time','slot_interval','closed_days')");
-  const s = Object.fromEntries(rr.rows.map(x => [x.key, x.value]));
-  const day = new Date(`${date}T12:00:00Z`).getUTCDay();
-  const closedDays = (s.closed_days || '').split(',').map(Number).filter(n => !Number.isNaN(n));
-  if (closedDays.includes(day)) return res.json({ slots: [], closed: true });
-  const mins = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
-  const fmt = n => String(Math.floor(n / 60)).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0');
-  const open = mins(s.opening_time || '09:00');
-  const close = mins(s.closing_time || '18:00');
-  const step = Math.max(5, Number(s.slot_interval) || 30);
-  const duration = Number(sr.rows[0].duration);
-  const booked = await pool.query("SELECT appointment_time::text AS time,duration FROM bookings WHERE appointment_date=$1 AND status IN ('Requested','Confirmed')", [date]);
-  const nowParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: salon.timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map(x => [x.type, x.value]));
-  const currentDayParts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: salon.timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(x => [x.type, x.value]));
-  const currentDay = `${currentDayParts.year}-${currentDayParts.month}-${currentDayParts.day}`;
-  const nowMins = Number(nowParts.hour) * 60 + Number(nowParts.minute);
-  const slots = [];
-  for (let t = open; t + duration <= close; t += step) {
-    if (date === currentDay && t <= nowMins) continue;
-    const taken = booked.rows.some(b => {
-      const bt = mins(String(b.time).slice(0, 5));
-      return t < bt + Number(b.duration) && bt < t + duration;
-    });
-    if (!taken) slots.push(fmt(t));
-  }
-  res.json({ slots, openingTime: s.opening_time || '09:00', closingTime: s.closing_time || '18:00' });
+  const [hours, booked] = await Promise.all([hoursSettings(pool), pool.query("SELECT appointment_time::text AS time,duration FROM bookings WHERE appointment_date=$1 AND status IN ('Requested','Confirmed')", [date])]);
+  res.json({ ...freeTimes(date, Number(sr.rows[0].duration), hours, booked.rows, salonNow()), openingTime: toTime(hours.open), closingTime: toTime(hours.close) });
+}));
+
+// The next 30 days with their free times, so the app can open on the first day that really has one
+app.get('/api/availability/days', requireAuth, asyncRoute(async (req, res) => {
+  const sr = await pool.query('SELECT duration FROM services WHERE id=$1 AND active=TRUE', [cleanText(req.query.service, 80)]);
+  if (!sr.rowCount) return res.status(400).json({ error: 'That service is no longer available.' });
+  const now = salonNow();
+  const [hours, booked] = await Promise.all([hoursSettings(pool), pool.query("SELECT appointment_date AS date, appointment_time::text AS time, duration FROM bookings WHERE appointment_date BETWEEN $1::date AND $1::date + 29 AND status IN ('Requested','Confirmed')", [now.today])]);
+  const days = Array.from({ length: 30 }, (_, i) => {
+    const d = new Date(now.today + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + i);
+    const date = d.toISOString().slice(0, 10);
+    return { date, ...freeTimes(date, Number(sr.rows[0].duration), hours, booked.rows.filter(b => b.date === date), now) };
+  });
+  res.json({ today: now.today, days, closingTime: toTime(hours.close) });
 }));
 
 app.get('/api/my/bookings', requireAuth, asyncRoute(async (req, res) => {
-  const r = await pool.query('SELECT id,service_name,price,duration,appointment_date,appointment_time,status,notes,created_at FROM bookings WHERE user_id=$1 ORDER BY appointment_date DESC, appointment_time DESC', [req.user.id]);
+  const r = await pool.query('SELECT id,service_name,price,full_price,duration,appointment_date,appointment_time,status,notes,created_at FROM bookings WHERE user_id=$1 ORDER BY appointment_date DESC, appointment_time DESC', [req.user.id]);
   res.json(r.rows);
 }));
 
@@ -1067,7 +1118,8 @@ app.get('/api/messages/unread-count', requireAuth, asyncRoute(async (req, res) =
     'SELECT COUNT(*)::int AS count FROM messages WHERE to_user_id=$1 AND read=FALSE',
     [req.user.id]
   );
-  res.json({ count: r.rows[0].count });
+  const news = req.user.role === 'admin' ? 0 : (await pool.query(`SELECT COUNT(*)::int AS n FROM posts p WHERE ${POST_LIVE} AND NOT EXISTS (SELECT 1 FROM post_views v WHERE v.post_id=p.id AND v.user_id=$2)`, [salonNow().today, req.user.id])).rows[0].n;
+  res.json({ count: r.rows[0].count, news });
 }));
 
 app.post('/api/messages', requireAuth, asyncRoute(async (req, res) => {
@@ -1105,7 +1157,7 @@ app.get('/api/admin/me', requireAdmin, asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/admin/bookings', requireAdmin, asyncRoute(async (req, res) => {
-  const r = await pool.query(`SELECT b.*, u.email AS client_email FROM bookings b LEFT JOIN users u ON u.id = b.user_id ORDER BY b.appointment_date DESC, b.appointment_time DESC LIMIT 200`);
+  const r = await pool.query(`SELECT b.*, u.email AS client_email FROM bookings b LEFT JOIN users u ON u.id = b.user_id ORDER BY b.appointment_date DESC, b.appointment_time DESC LIMIT 2000`);
   res.json(r.rows.map(b => {
     const when = `${b.service_name} on ${niceDate(b.appointment_date)} at ${String(b.appointment_time).slice(0, 5)}`;
     const text = b.status === 'Confirmed' ? `Hello ${b.customer_name}, your booking for ${when} is confirmed. We look forward to seeing you!`
@@ -1191,7 +1243,7 @@ app.get('/api/admin/settings', requireAdmin, asyncRoute(async (req, res) => {
 }));
 
 app.patch('/api/admin/settings', requireAdmin, asyncRoute(async (req, res) => {
-const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot_interval', 'closed_days', 'business_type', 'tagline', 'color_primary', 'color_accent', 'color_cream', 'logo_style', 'theme_mode', 'theme_client', 'theme_dash', 'theme_special'];
+const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot_interval', 'clients_at_once', 'closed_days', 'business_type', 'tagline', 'color_primary', 'color_accent', 'color_cream', 'logo_style', 'theme_mode', 'theme_client', 'theme_dash', 'theme_special'];
   const updates = [];
   for (const k of allowed) {
     if (req.body[k] === undefined) continue;
@@ -1199,6 +1251,7 @@ const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot
     if (k === 'whatsapp' && v && !/^\+?[0-9]{9,15}$/.test(v.replace(/[\s()-]/g, ''))) return res.status(400).json({ error: 'WhatsApp must be international digits only.' });
     if (['opening_time', 'closing_time'].includes(k) && !validTime(v)) return res.status(400).json({ error: 'Times must be HH:MM.' });
     if (k === 'slot_interval' && (!Number.isInteger(Number(v)) || Number(v) < 5 || Number(v) > 120)) return res.status(400).json({ error: 'Slot interval must be 5–120 minutes.' });
+    if (k === 'clients_at_once' && (!/^\d{1,2}$/.test(v) || Number(v) > 50)) return res.status(400).json({ error: 'Clients at the same time must be 0 to 50.' });
     if (k === 'closed_days' && !/^(?:[0-6](?:,[0-6])*)?$/.test(v)) return res.status(400).json({ error: 'Closed days must be 0-6 comma-separated.' });
     if (k.startsWith('theme_') && k !== 'theme_mode' && !THEME_MAIN[v] && !/^#[0-9a-f]{6}$/i.test(v)) return res.status(400).json({ error: 'Choose one of the colours.' });
     if (k === 'salon_name' && v.length > 60) return res.status(400).json({ error: 'Business name is too long (60 letters at most).' });
@@ -1443,6 +1496,83 @@ app.post('/api/profile/avatar', requireAuth, uploadMiddleware, asyncRoute(async 
   );
   const updated = await pool.query('SELECT id,email,full_name,phone,role,avatar_url FROM users WHERE id=$1', [req.user.id]);
   res.json(updated.rows[0]);
+}));
+
+// ---- Offers and news ----
+const POST_COLS = `p.id, p.kind, p.title, p.body, p.service_id, p.offer_price, p.starts_on, p.ends_on, p.created_at,
+  s.name AS service_name, s.price AS service_price, s.active AS service_active,
+  CASE WHEN p.image_data IS NULL THEN '' ELSE '/api/posts/' || p.id || '/image?v=' || FLOOR(EXTRACT(EPOCH FROM p.updated_at))::bigint END AS image_url`;
+app.get('/api/posts', requireAuth, asyncRoute(async (req, res) => {
+  const r = await pool.query(`SELECT ${POST_COLS}, EXISTS (SELECT 1 FROM post_views v WHERE v.post_id=p.id AND v.user_id=$2) AS seen
+    FROM posts p LEFT JOIN services s ON s.id=p.service_id WHERE ${POST_LIVE} ORDER BY p.starts_on DESC, p.created_at DESC LIMIT 60`, [salonNow().today, req.user.id]);
+  res.json(r.rows);
+}));
+app.get('/api/posts/:id/image', requireAuth, asyncRoute(async (req, res) => {
+  const r = await pool.query('SELECT image_data, image_mime FROM posts WHERE id=$1', [cleanText(req.params.id, 30)]);
+  if (!r.rowCount || !r.rows[0].image_data) return res.status(404).end();
+  res.setHeader('Content-Type', r.rows[0].image_mime);
+  res.setHeader('Cache-Control', 'private, max-age=604800');
+  res.send(r.rows[0].image_data);
+}));
+app.post('/api/posts/seen', requireAuth, asyncRoute(async (req, res) => {
+  const ids = (Array.isArray(req.body.ids) ? req.body.ids : []).slice(0, 60).map(x => cleanText(x, 30));
+  if (ids.length && req.user.role !== 'admin') await pool.query('INSERT INTO post_views(post_id,user_id) SELECT id,$2 FROM posts WHERE id = ANY($1) ON CONFLICT DO NOTHING', [ids, req.user.id]);
+  res.json({ ok: true });
+}));
+app.get('/api/admin/posts', requireAdmin, asyncRoute(async (req, res) => {
+  const now = salonNow();
+  const r = await pool.query(`SELECT ${POST_COLS}, p.active,
+      CASE WHEN NOT p.active THEN 'stopped' WHEN p.starts_on > $1::date THEN 'waiting' WHEN p.ends_on < $1::date THEN 'ended' ELSE 'live' END AS state,
+      (SELECT COUNT(*)::int FROM post_views v JOIN users u ON u.id=v.user_id AND u.role='client' WHERE v.post_id=p.id) AS seen_by,
+      (SELECT COUNT(*)::int FROM bookings b WHERE b.offer_id=p.id AND b.status <> 'Cancelled') AS booked
+    FROM posts p LEFT JOIN services s ON s.id=p.service_id ORDER BY p.created_at DESC LIMIT 200`, [now.today]);
+  const c = await pool.query("SELECT COUNT(*)::int AS n FROM users WHERE role='client'");
+  res.json({ today: now.today, clients: c.rows[0].n, posts: r.rows });
+}));
+async function savePost(req, res) {
+  const id = req.params.id ? cleanText(req.params.id, 30) : null;
+  const kind = req.body.kind === 'offer' ? 'offer' : 'news';
+  const title = cleanText(req.body.title, 80), body = cleanText(req.body.body, 1000);
+  const starts = cleanText(req.body.starts_on, 10), ends = cleanText(req.body.ends_on, 10) || null;
+  const serviceId = kind === 'offer' ? cleanText(req.body.service_id, 80) || null : null;
+  let price = null;
+  if (title.length < 3) return res.status(400).json({ error: 'Write a title of at least 3 letters.' });
+  if (!validDate(starts)) return res.status(400).json({ error: 'Choose the first day.' });
+  if (ends && (!validDate(ends) || ends < starts)) return res.status(400).json({ error: 'The last day must be on or after the first day.' });
+  if (kind === 'offer' && !ends) return res.status(400).json({ error: 'An offer needs a last day.' });
+  if (serviceId) {
+    const s = await pool.query('SELECT price FROM services WHERE id=$1', [serviceId]);
+    if (!s.rowCount) return res.status(400).json({ error: 'Choose the service again.' });
+    price = Number(req.body.offer_price);
+    if (String(req.body.offer_price ?? '').trim() === '' || !Number.isInteger(price) || price < 0) return res.status(400).json({ error: 'Write the offer price in whole numbers.' });
+    if (price >= s.rows[0].price) return res.status(400).json({ error: `The offer price must be lower than the normal price, ${s.rows[0].price}.` });
+  }
+  if (req.file && !/^image\/(jpeg|png|webp|gif)$/.test(req.file.mimetype)) return res.status(400).json({ error: 'Choose a photo (JPG or PNG).' });
+  if (req.file && req.file.size > 5 * 1024 * 1024) return res.status(400).json({ error: 'That photo is too big. Choose one under 5 MB.' });
+  const vals = [kind, title, body, serviceId, price, starts, ends];
+  let out = id;
+  if (id) {
+    const r = await pool.query('UPDATE posts SET kind=$1,title=$2,body=$3,service_id=$4,offer_price=$5,starts_on=$6,ends_on=$7,updated_at=NOW() WHERE id=$8 RETURNING id', [...vals, id]);
+    if (!r.rowCount) return res.status(404).json({ error: 'It was already deleted.' });
+  } else {
+    out = makeId('PST');
+    await pool.query('INSERT INTO posts(kind,title,body,service_id,offer_price,starts_on,ends_on,id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)', [...vals, out]);
+  }
+  if (req.file) await pool.query('UPDATE posts SET image_data=$1,image_mime=$2 WHERE id=$3', [req.file.buffer, req.file.mimetype, out]);
+  else if (req.body.no_image === '1') await pool.query("UPDATE posts SET image_data=NULL,image_mime='' WHERE id=$1", [out]);
+  res.status(id ? 200 : 201).json({ ok: true, id: out });
+}
+app.post('/api/admin/posts', requireAdmin, uploadMiddleware, asyncRoute(savePost));
+app.post('/api/admin/posts/:id', requireAdmin, uploadMiddleware, asyncRoute(savePost));
+app.patch('/api/admin/posts/:id', requireAdmin, asyncRoute(async (req, res) => {
+  if (typeof req.body.active !== 'boolean') return res.status(400).json({ error: 'Nothing to change.' });
+  const r = await pool.query('UPDATE posts SET active=$1 WHERE id=$2 RETURNING id', [req.body.active, cleanText(req.params.id, 30)]);
+  if (!r.rowCount) return res.status(404).json({ error: 'It was already deleted.' });
+  res.json({ ok: true });
+}));
+app.delete('/api/admin/posts/:id', requireAdmin, asyncRoute(async (req, res) => {
+  await pool.query('DELETE FROM posts WHERE id=$1', [cleanText(req.params.id, 30)]);
+  res.json({ ok: true });
 }));
 
 app.get('/api/reviews', asyncRoute(async (req, res) => {

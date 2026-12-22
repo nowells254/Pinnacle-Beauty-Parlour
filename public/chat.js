@@ -52,8 +52,9 @@ let unreadSeen = null;
 async function checkUnread() {
   if (!user) { unreadSeen = null; return; }
   try {
-    const { count } = await api('/api/messages/unread-count');
+    const { count, news = 0 } = await api('/api/messages/unread-count');
     updateMsgBadge(count);
+    $$('[data-badge=news]').forEach(b => { b.textContent = news; b.classList.toggle('hidden', !news); });
     if (unreadSeen !== null && count > unreadSeen && !chatStop) { Sound.received(); toast('You have a new message'); }
     unreadSeen = count;
   } catch {}

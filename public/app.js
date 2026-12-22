@@ -22,7 +22,7 @@ async function api(url, opts = {}) {
   const r = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
   let data = {};
   try { data = await r.json(); } catch {}
-  if (!r.ok) throw new Error(data.error || `Request failed (${r.status})`);
+  if (!r.ok) throw Object.assign(new Error(data.error || `Request failed (${r.status})`), { code: data.code || '' });
   return data;
 }
 
