@@ -1,0 +1,301 @@
+'use strict';
+// ---------------------------------------------------------------------------
+// DESK: the queue, walk-ins, a worker's own page, the poster and alerts
+// ---------------------------------------------------------------------------
+
+const isDesk = () => !!user && ['admin', 'reception'].includes(user.role);
+const homeTab = () => ({ admin: 'overview', reception: 'queue', staff: 'work' })[user?.role] || 'home';
+const agoText = t => { const m = Math.max(0, Math.round((Date.now() - new Date(t)) / 60000)); return m < 1 ? 'just now' : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; };
+const doesIt = (w, s) => w.cats.includes(s.category) || w.svcs.includes(s.id);
+
+// Loads again every few seconds, but never while the person is choosing something
+function keepFresh(host, every, load) {
+  const id = setInterval(() => {
+    if (!host.isConnected) return clearInterval(id);
+    if (document.hidden || host.querySelector('details[open]') || host.contains(document.activeElement) && document.activeElement.matches('select, input')) return;
+    load().catch(() => {});
+  }, every);
+}
+
+// ================= THE QUEUE (owner and receptionist) =================
+async function renderQueue(host) {
+  let q = null, sig = '';
+  services = await api('/api/services');
+  $('#dashTools').innerHTML = `${user.role === 'admin' ? '<button type="button" class="btn btn-line" id="doorPoster">Door poster</button>' : ''}<button type="button" class="btn btn-main" id="addWalk">Add a walk-in</button>`;
+  $('#doorPoster')?.addEventListener('click', openPoster);
+  const line = (b, i, act, sub) => `<article class="bk q" data-id="${esc(b.id)}">
+      <div class="date">${i === '' ? `<strong class="q-time">${hhmm(b.appointment_time)}</strong>` : `<strong>${i}</strong>`}</div>
+      <div class="bk-main"><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${duration(b.duration)}</span><span>${sub}</span>${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div>
+      <div class="bk-act">${act}</div></article>`;
+  const kind = b => b.walk_in ? 'Walk-in' : `Booked for ${hhmm(b.appointment_time)}`;
+  const withWho = b => b.worker_name ? `, ${b.worker_asked ? 'asked for' : 'with'} ${esc(b.worker_name)}` : '';
+  const step = (s, label, cls = 'btn-main') => `<button type="button" class="btn ${cls}" data-step="${s}">${label}</button>`;
+  const item = (s, label, bad) => `<button type="button" ${bad ? 'class="bad"' : ''} data-step="${s}">${label}</button>`;
+  const contact = b => [b.phone && `<a href="tel:${esc(b.phone)}">Call</a>`];
+  const draw = () => {
+    const part = (title, list, empty, row) => `<section class="card rows"><h2>${title} <b class="count">${list.length}</b></h2>${list.map(row).join('') || `<p class="quiet">${empty}</p>`}</section>`;
+    host.innerHTML = `<div class="two queue"><div class="stack">
+      ${part('Waiting', q.waiting, 'Nobody is waiting.', (b, i) => line(b, i + 1, step('serve', 'Serve now') + moreMenu(b.customer_name, [i > 0 && item('up', 'Move up'), i < q.waiting.length - 1 && item('down', 'Move down'), ...contact(b), !b.walk_in && item('back', 'Not here yet'), item('left', 'Left without service', true)]), `${kind(b)}${withWho(b)}. Waiting ${agoText(b.arrived_at)}`))}
+      ${part('Being served', q.serving, 'Nobody is being served now.', b => line(b, '', step('finish', 'Finished') + moreMenu(b.customer_name, [item('back', 'Back to waiting'), ...contact(b)]), `${b.worker_name ? `With ${esc(b.worker_name)}` : 'No worker chosen'}. Started ${agoText(b.served_at)} ago`.replace('just now ago', 'just now')))}
+      ${part('Booked today, not here yet', q.expected, 'No more bookings today.', b => line(b, '', step('arrive', 'Arrived', 'btn-soft') + moreMenu(b.customer_name, [...contact(b), hhmm(b.appointment_time) <= clockNow(q.mins) && item('missed', 'Did not come', true)]), `${b.status === 'Requested' ? 'Not confirmed yet' : 'Confirmed'}${withWho(b)}`))}
+      ${part('Finished today', q.done, 'Nobody yet.', b => line(b, '', '', `${b.worker_name ? `By ${esc(b.worker_name)}, f` : 'F'}inished at ${clockTime(b.finished_at)}`))}
+    </div><section class="card"><h2>Workers</h2>${q.team.length ? q.team.map(w => `<div class="duty">${avatarHtml(w.name, w.avatarUrl, 40)}<span class="bk-main"><strong>${esc(w.name)}</strong><span>${w.with.length ? `Serving ${esc(w.with.join(', '))}` : w.onDuty ? 'At work, free' : 'Not at work'}</span></span><button type="button" class="switch" role="switch" aria-checked="${w.onDuty}" aria-label="${esc(w.name)} is at work" data-duty="${esc(w.id)}"><i></i></button></div>`).join('') : `<p class="quiet">No workers yet.${user.role === 'admin' ? ' Add them under Staff.' : ''}</p>`}</section></div>`;
+  };
+  const load = async () => {
+    const d = await api('/api/desk/queue'), s = JSON.stringify({ ...d, mins: Math.floor(d.mins / 2) });
+    if (s === sig || !host.isConnected) return;
+    q = d; sig = s; draw();
+  };
+  await load();
+  keepFresh(host, 6000, load);
+
+  const whoSheet = b => {
+    const svc = services.find(s => s.id === b.service_id) || { id: b.service_id, category: '' };
+    const good = q.team.filter(w => doesIt(w, svc)), others = q.team.filter(w => !good.includes(w));
+    const opt = w => `<label class="who"><input type="radio" name="w" value="${esc(w.id)}" ${b.worker_id === w.id ? 'checked' : ''}><span><strong>${esc(w.name)}</strong> <small>${w.with.length ? `Serving ${esc(w.with.join(', '))}` : w.onDuty ? 'At work, free' : 'Not at work'}</small></span></label>`;
+    const sort = l => [...l].sort((x, y) => (y.onDuty - x.onDuty) || (x.with.length - y.with.length));
+    const box = openSheet(`Who will serve ${firstName(b.customer_name)}?`, `<form class="form">${b.worker_asked ? `<p class="quiet">${esc(firstName(b.customer_name))} asked for ${esc(b.worker_name || 'a worker who has left')}.</p>` : ''}
+      ${good.length ? `<div class="whos">${sort(good).map(opt).join('')}</div>` : ''}${others.length ? `<details class="fold" ${good.length ? '' : 'open'}><summary>Other workers</summary><div class="whos">${sort(others).map(opt).join('')}</div></details>` : ''}
+      <label class="who"><input type="radio" name="w" value="" ${b.worker_id ? '' : 'checked'}><span><strong>No name</strong> <small>Decide later</small></span></label>
+      <button type="submit" class="btn btn-main big">Serve now</button></form>`);
+    box.querySelector('form').addEventListener('submit', e => { e.preventDefault(); const v = e.target.querySelector('[name=w]:checked')?.value || ''; closeSheet(); go(b, 'serve', { worker: v }); });
+  };
+  const go = async (b, s, more = {}) => {
+    try {
+      if (s === 'missed') await api(`/api/admin/bookings/${encodeURIComponent(b.id)}`, { method: 'PATCH', body: JSON.stringify({ status: 'Missed' }) });
+      else await api(`/api/desk/queue/${encodeURIComponent(b.id)}`, { method: 'PATCH', body: JSON.stringify({ step: s, ...more }) });
+      const n = firstName(b.customer_name);
+      toast({ serve: `${n} is being served`, arrive: `${n} is in the queue`, finish: `${n} is finished`, left: `${n} was taken out of the queue`, missed: `${n} did not come` }[s] || 'Changed');
+    } catch (e) { toast(e.message); }
+    await load().catch(() => {});
+  };
+  host.addEventListener('click', async e => {
+    const st = e.target.closest('[data-step]'), du = e.target.closest('[data-duty]');
+    if (du) {
+      const w = q.team.find(x => x.id === du.dataset.duty);
+      du.disabled = true;
+      try { await api(`/api/desk/team/${encodeURIComponent(w.id)}/duty`, { method: 'PATCH', body: JSON.stringify({ on: !w.onDuty }) }); } catch (err) { toast(err.message); }
+      return load();
+    }
+    if (!st) return;
+    const id = st.closest('[data-id]').dataset.id, b = [...q.waiting, ...q.serving, ...q.expected].find(x => x.id === id), s = st.dataset.step;
+    if (s === 'serve' && q.team.length) return whoSheet(b);
+    if (s === 'left' && !confirm(`Take ${b.customer_name} out of the queue?`)) return;
+    if (s === 'missed' && !confirm(`Mark that ${b.customer_name} did not come?`)) return;
+    st.disabled = true;
+    go(b, s);
+  });
+  $('#addWalk').addEventListener('click', () => walkSheet(() => q.team, load));
+}
+const clockNow = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+const serviceOptions = (list, chosen = '') => [...new Set(list.map(s => s.category || 'Other'))].map(c => `<optgroup label="${esc(c)}">${list.filter(s => (s.category || 'Other') === c).map(s => `<option value="${esc(s.id)}" ${s.id === chosen ? 'selected' : ''}>${esc(s.name)}, ${priceText(priceNow(s))}</option>`).join('')}</optgroup>`).join('');
+
+function walkSheet(team, done) {
+  const box = openSheet('Add a walk-in', `<form class="form">
+    <label>Name<input name="who" required minlength="2" maxlength="100" autocomplete="off"></label>
+    <label>Service<select name="service" required><option value="">Choose a service</option>${serviceOptions(services)}</select></label>
+    <label>Worker<select name="worker"><option value="">Anyone</option></select></label>
+    <label>Phone number, if they give it<input name="tel" type="tel" maxlength="20" autocomplete="off" placeholder="07XX XXX XXX"></label>
+    <div class="feedback" aria-live="polite"></div><button type="submit" class="btn btn-main big">Put in the queue</button></form>`);
+  const f = box.querySelector('form');
+  f.service.addEventListener('change', () => {
+    const s = services.find(x => x.id === f.service.value);
+    f.worker.innerHTML = '<option value="">Anyone</option>' + (s ? team().filter(w => doesIt(w, s)).map(w => `<option value="${esc(w.id)}">${esc(w.name)}, ${w.onDuty ? 'at work' : 'not at work'}</option>`).join('') : '');
+  });
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    const b = f.querySelector('[type=submit]');
+    b.disabled = true;
+    try {
+      const d = await api('/api/desk/walkins', { method: 'POST', body: JSON.stringify({ name: f.who.value.trim(), service: f.service.value, worker: f.worker.value, phone: f.tel.value.trim() }) });
+      closeSheet(); toast(d.linked ? 'In the queue. They also see their place in the app.' : 'In the queue'); done();
+    } catch (err) { feedback(f.querySelector('.feedback'), err.message, true); b.disabled = false; }
+  });
+  f.who.focus();
+}
+
+// ================= A WORKER'S OWN PAGE =================
+async function renderWork(host) {
+  let sig = '';
+  const row = (b, act, sub) => `<li><time>${hhmm(b.appointment_time)}</time><div><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${duration(b.duration)}</span><span>${sub}</span>${b.notes ? `<span>Note: ${esc(b.notes)}</span>` : ''}</div>${act}</li>`;
+  const load = async () => {
+    const w = await api('/api/my/work'), s = JSON.stringify(w) + Math.floor(Date.now() / 60000);
+    if (s === sig || !host.isConnected) return;
+    sig = s;
+    const part = (title, list) => list.length ? `<section class="card"><h2>${title}</h2><ol class="day-list">${list.join('')}</ol></section>` : '';
+    const now = part('With you now', w.serving.map(b => row(b, `<button type="button" class="btn btn-main" data-step="finish" data-id="${esc(b.id)}">Finished</button>`, `Started ${agoText(b.served_at)} ago`.replace('just now ago', 'just now'))))
+      + part('Waiting for you', w.waiting.map(b => row(b, `<button type="button" class="btn btn-main" data-step="serve" data-id="${esc(b.id)}">Start</button>`, `Waiting ${agoText(b.arrived_at)}`)))
+      + part('Coming today', w.expected.map(b => row(b, '', 'Not here yet')))
+      + part('Coming up', w.next.map(b => row(b, '', dayWord(b.appointment_date))))
+      + part('Finished today', w.done.map(b => row(b, '', 'Done')));
+    host.innerHTML = `<header class="hello"><div><h1>${greeting()}${user.fullName ? ', ' + esc(firstName(user.fullName)) : ''}</h1><p>${w.onDuty ? 'You are at work' : 'You are not at work'}</p></div></header>
+      <button type="button" class="btn big ${w.onDuty ? 'btn-line' : 'btn-main'}" data-on="${!w.onDuty}">${w.onDuty ? 'I have left' : 'I am here'}</button>
+      <div class="alert-slot"></div>${now || '<div class="empty">No work given to you yet. It shows here when the salon gives you a client.</div>'}`;
+    alertCard(host.querySelector('.alert-slot'), 'Know when a client is waiting for you, even when the app is closed.');
+  };
+  await load();
+  keepFresh(host, 6000, load);
+  host.addEventListener('click', async e => {
+    const on = e.target.closest('[data-on]'), st = e.target.closest('[data-step]');
+    if (!on && !st) return;
+    (on || st).disabled = true;
+    try {
+      if (on) { await api('/api/my/duty', { method: 'PATCH', body: JSON.stringify({ on: on.dataset.on === 'true' }) }); toast(on.dataset.on === 'true' ? 'Welcome. You are at work.' : 'You are not at work now.'); }
+      else await api(`/api/my/work/${encodeURIComponent(st.dataset.id)}`, { method: 'PATCH', body: JSON.stringify({ step: st.dataset.step }) });
+    } catch (err) { toast(err.message); }
+    sig = ''; load().catch(() => {});
+  });
+}
+
+// ================= THE CLIENT IN THE QUEUE =================
+const doorKey = {
+  get() { try { return sessionStorage.getItem('pinnacle_door') || ''; } catch { return this.mem || ''; } },
+  set(v) { this.mem = v; try { v ? sessionStorage.setItem('pinnacle_door', v) : sessionStorage.removeItem('pinnacle_door'); } catch {} }
+};
+(() => {
+  const u = new URL(location.href), q = u.searchParams.get('q');
+  if (!q) return;
+  doorKey.set(q);
+  history.replaceState({}, '', '/');
+})();
+
+async function queueCard(slot) {
+  let sig = null;
+  const load = async () => {
+    const q = await api('/api/my/queue'), s = JSON.stringify(q);
+    if (s === sig || !slot.isConnected) return;
+    const was = sig; sig = s;
+    slot.innerHTML = !q ? '' : `<section class="hero-card in-queue"><div class="row"><span>${esc(q.service)}${q.worker ? ` with ${esc(q.worker)}` : ''}</span><b>In the queue</b></div>
+      <h2>${q.state === 'serving' ? 'It is your turn' : q.before === 0 ? 'You are next' : `${q.before} ${q.before === 1 ? 'person' : 'people'} before you`}</h2>
+      <p>${q.state === 'serving' ? 'Please come in.' : q.early ? `You came early. Your time is ${q.early}, and you go first then.` : 'Please stay close. We will call you.'}</p>
+      ${q.state === 'waiting' ? '<div class="row"><button type="button" class="btn btn-ghost" data-leave>Leave the queue</button></div>' : ''}</section>`;
+    if (was && q && (q.state === 'serving' || q.before === 0)) Sound.received();
+  };
+  await load();
+  keepFresh(slot, 7000, load);
+  slot.addEventListener('click', async e => {
+    if (!e.target.closest('[data-leave]') || !confirm('Leave the queue? You lose your place.')) return;
+    try { await api('/api/my/queue/leave', { method: 'POST' }); toast('You left the queue'); } catch (err) { toast(err.message); }
+    load();
+  });
+}
+async function renderJoin(host) {
+  const code = doorKey.get();
+  if (!code) { host.innerHTML = '<div class="empty">To join the queue, scan the poster at our door with your phone camera.</div>'; return; }
+  const [c, list] = await Promise.all([api('/api/queue/check', { method: 'POST', body: JSON.stringify({ code }) }), api('/api/services')]);
+  services = list;
+  if (c.inQueue) { doorKey.set(''); return goTab('home'); }
+  host.innerHTML = `${c.booked.map(b => `<section class="card"><h2>You have a booking today</h2><p>${esc(b.service)} at ${esc(b.time)}</p><button type="button" class="btn btn-main big" data-here="${esc(b.id)}">I am here</button></section>`).join('')}
+    <form class="card form" id="joinForm"><h2>${c.booked.length ? 'Or join for something else' : 'Join the queue'}</h2>
+      <label>Service<select name="service" required><option value="">Choose a service</option>${serviceOptions(services)}</select></label>
+      <label>Worker<select name="worker"><option value="">Anyone</option></select></label>
+      <div class="feedback" aria-live="polite"></div><button type="submit" class="btn btn-main big">Join the queue</button></form>`;
+  const f = $('#joinForm');
+  f.service.addEventListener('change', async () => {
+    f.worker.innerHTML = '<option value="">Anyone</option>';
+    const id = f.service.value;
+    if (!id) return;
+    const d = await api('/api/availability/days?service=' + encodeURIComponent(id)).catch(() => ({ workers: [] }));
+    if (f.service.value === id) f.worker.innerHTML += d.workers.filter(w => w.onDuty).map(w => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join('');
+  });
+  const join = async (body, b) => {
+    b.disabled = true;
+    try { await api('/api/queue/join', { method: 'POST', body: JSON.stringify({ code, ...body }) }); doorKey.set(''); toast('You are in the queue'); goTab('home'); }
+    catch (err) { b.disabled = false; feedback(f.querySelector('.feedback'), err.message, true); }
+  };
+  f.addEventListener('submit', e => { e.preventDefault(); join({ service: f.service.value, worker: f.worker.value }, f.querySelector('[type=submit]')); });
+  host.addEventListener('click', e => { const b = e.target.closest('[data-here]'); if (b) join({ booking: b.dataset.here }, b); });
+}
+
+// ================= THE POSTER FOR THE DOOR =================
+async function openPoster() {
+  let d;
+  try { d = await api('/api/admin/door'); } catch (e) { return toast(e.message); }
+  $('#poster')?.remove();
+  document.body.insertAdjacentHTML('beforeend', `<div id="poster"><div class="poster-bar"><button type="button" class="btn btn-main" data-p="print">Print</button><button type="button" class="btn btn-line" data-p="new">Make a new code</button><button type="button" class="btn btn-line" data-p="close">Close</button></div>
+    <div class="sheet-a4"><div class="poster-logo">${logoHtml(210, false)}</div><h1>Welcome to ${esc(config.name)}</h1><p class="big-line">Scan to join the queue</p>
+      <svg class="qr" viewBox="-3 -3 ${d.size + 6} ${d.size + 6}" shape-rendering="crispEdges" role="img" aria-label="QR code"><rect x="-3" y="-3" width="${d.size + 6}" height="${d.size + 6}" fill="#fff"/><path d="${d.path}" fill="#000"/></svg>
+      <ol><li>Open your phone camera and point it at the code</li><li>Create your account, or log in</li><li>Choose your service and see your place</li></ol>
+      <p class="poster-foot">Book from home: ${esc(d.site)}</p></div></div>`);
+  document.body.classList.add('postering');
+  $('#poster').addEventListener('click', async e => {
+    const p = e.target.closest('[data-p]')?.dataset.p;
+    if (p === 'print') window.print();
+    if (p === 'close') { $('#poster').remove(); document.body.classList.remove('postering'); }
+    if (p === 'new' && confirm('Make a new code? Posters you already printed will stop working.')) {
+      try { await api('/api/admin/door/new', { method: 'POST' }); await openPoster(); toast('New code. Print the poster again.'); } catch (err) { toast(err.message); }
+    }
+  });
+}
+
+// ================= ALERTS =================
+const Alerts = {
+  can: 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window,
+  apple: /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1),
+  key() { const s = config.pushKey || '', b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)); return Uint8Array.from(b, c => c.charCodeAt(0)); },
+  async sub() { const r = this.can && await navigator.serviceWorker.getRegistration(); return r ? r.pushManager.getSubscription() : null; },
+  async on() {
+    if (await Notification.requestPermission() !== 'granted') throw new Error('Alerts are blocked. Allow notifications for this app in your browser or phone settings, then try again.');
+    await navigator.serviceWorker.register('/sw.js');
+    const reg = await navigator.serviceWorker.ready, key = this.key();
+    let s = await reg.pushManager.getSubscription();
+    // An old subscription made with another key never works again
+    if (s && s.options?.applicationServerKey && String(new Uint8Array(s.options.applicationServerKey)) !== String(key)) { await s.unsubscribe(); s = null; }
+    s = s || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    await api('/api/push', { method: 'POST', body: JSON.stringify({ subscription: s }) });
+  },
+  async off() {
+    const s = await this.sub();
+    if (!s) return;
+    await api('/api/push/off', { method: 'POST', body: JSON.stringify({ endpoint: s.endpoint }) }).catch(() => {});
+    await s.unsubscribe().catch(() => {});
+  },
+  // Every visit makes sure the salon still knows this device, and for the right person
+  async renew() { if (this.can && Notification.permission === 'granted' && await this.sub()) await this.on(); }
+};
+const alertsLater = { get() { try { return Number(localStorage.getItem('pinnacle_alert_later')) > Date.now(); } catch { return false; } }, set() { try { localStorage.setItem('pinnacle_alert_later', Date.now() + 7 * 864e5); } catch {} } };
+async function alertCard(slot, why) {
+  if (!slot || alertsLater.get()) return;
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  if (!Alerts.can) {
+    if (!Alerts.apple || installed) return;
+    slot.innerHTML = `<section class="card alert-card"><div><strong>Get alerts on your iPhone</strong><span>Tap Share, then Add to Home Screen. Open the app from there and turn alerts on.</span></div><button type="button" class="btn btn-line" data-al="later">Not now</button></section>`;
+  } else {
+    if (Notification.permission === 'denied' || await Alerts.sub().catch(() => null)) return;
+    slot.innerHTML = `<section class="card alert-card"><div><strong>Turn on alerts</strong><span>${esc(why)}</span></div><div class="row"><button type="button" class="btn btn-main" data-al="on">Turn on</button><button type="button" class="btn btn-line" data-al="later">Not now</button></div></section>`;
+  }
+  slot.addEventListener('click', async e => {
+    const b = e.target.closest('[data-al]');
+    if (!b) return;
+    if (b.dataset.al === 'later') { alertsLater.set(); slot.innerHTML = ''; return; }
+    b.disabled = true;
+    try { await Alerts.on(); slot.innerHTML = ''; toast('Alerts are on'); } catch (err) { b.disabled = false; toast(err.message); }
+  });
+}
+// The switch in My profile
+async function alertSettings(box) {
+  const draw = async () => {
+    const on = Alerts.can && Notification.permission === 'granted' && !!(await Alerts.sub().catch(() => null));
+    box.innerHTML = `<h2>Alerts</h2>${!Alerts.can ? `<p class="quiet">${Alerts.apple ? 'On iPhone, first tap Share, then Add to Home Screen. Open the app from there and come back to this page.' : 'This browser cannot show alerts. Try Chrome.'}</p>`
+      : `<p class="quiet">${on ? 'Alerts are on for this device, also when the app is closed.' : Notification.permission === 'denied' ? 'Alerts are blocked. Allow notifications for this app in your browser or phone settings, then come back.' : 'Hear about your bookings and messages when the app is closed.'}</p>
+      <div class="row"><button type="button" class="btn ${on ? 'btn-line' : 'btn-main'}" data-al="${on ? 'off' : 'on'}">${on ? 'Turn off' : 'Turn on'}</button>${on ? '<button type="button" class="btn btn-soft" data-al="test">Send me a test</button>' : ''}</div>`}`;
+  };
+  await draw();
+  box.addEventListener('click', async e => {
+    const b = e.target.closest('[data-al]');
+    if (!b) return;
+    b.disabled = true;
+    try {
+      if (b.dataset.al === 'test') { const d = await api('/api/push/test', { method: 'POST' }); toast(d.sent ? 'Sent. It should arrive in a few seconds.' : 'It could not be sent. Turn alerts off and on again.'); b.disabled = false; return; }
+      await Alerts[b.dataset.al](); toast(b.dataset.al === 'on' ? 'Alerts are on' : 'Alerts are off');
+    } catch (err) { toast(err.message); }
+    draw();
+  });
+}
+// A tapped alert opens the right page
+const canOpen = tab => (NAV[user.role] || NAV.client).some(g => g[1].some(x => x[0] === tab));
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => {
+  if (!user) return;
+  if (e.data?.open !== undefined) { if (canOpen(e.data.open)) goTab(e.data.open); }
+  if (e.data?.note) { if (e.data.note.tab !== 'messages') { Sound.received(); toast(`${e.data.note.title}. ${e.data.note.body}`); } checkUnread(); }
+});

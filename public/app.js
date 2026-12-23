@@ -691,6 +691,7 @@ async function loadReviewsPublic() {
 applyBranding();
 bindEvents();
 setAppMode('app');
+if (doorKey.get()) $$('[data-join]').forEach(x => x.classList.remove('hidden'));
 checkAuth()
   .then(loadPublic)
   .then(() => { if (user) openDash(); })

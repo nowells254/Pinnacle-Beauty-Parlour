@@ -48,13 +48,18 @@ function updateMsgBadge(count) {
     b.classList.toggle('hidden', !count);
   });
 }
-let unreadSeen = null;
+let unreadSeen = null, pendingSeen = null;
 async function checkUnread() {
-  if (!user) { unreadSeen = null; return; }
+  if (!user) { unreadSeen = pendingSeen = null; return; }
   try {
-    const { count, news = 0 } = await api('/api/messages/unread-count');
+    const { count, news = 0, pending = 0 } = await api('/api/messages/unread-count');
     updateMsgBadge(count);
     $$('[data-badge=news]').forEach(b => { b.textContent = news; b.classList.toggle('hidden', !news); });
+    if (isDesk()) {
+      $$('[data-badge=bookings]').forEach(b => { b.textContent = pending; b.classList.toggle('hidden', !pending); });
+      if (pendingSeen !== null && pending > pendingSeen) { Sound.received(); toast('New booking to confirm'); }
+      pendingSeen = pending;
+    }
     if (unreadSeen !== null && count > unreadSeen && !chatStop) { Sound.received(); toast('You have a new message'); }
     unreadSeen = count;
   } catch {}
@@ -204,7 +209,7 @@ async function renderMessages(host) {
     const b = e.target.closest('.conv');
     if (b) openPeer({ id: b.dataset.id, name: b.dataset.name, avatarUrl: b.dataset.ava });
   });
-  $('#chatBack').addEventListener('click', () => isAdmin ? closePeer() : goTab('home'));
+  $('#chatBack').addEventListener('click', () => isAdmin ? closePeer() : goTab(homeTab()));
 
   function grow() { box.style.height = 'auto'; box.style.height = Math.min(box.scrollHeight, 130) + 'px'; }
   function tellTyping(to) {
