@@ -84,18 +84,18 @@ app.get('/manifest.webmanifest', (req, res, next) => {
     const s = Object.fromEntries(r.rows.map(x => [x.key, x.value]));
     const name = s.salon_name || salon.name;
     const main = THEME_MAIN[s.theme_client] || (/^#[0-9a-f]{6}$/i.test(s.theme_client || '') ? s.theme_client : THEME_MAIN.emerald);
-    const v = f.rows[0].v ? new Date(f.rows[0].v).getTime() : 40;
+    const v = f.rows[0].v ? new Date(f.rows[0].v).getTime() : 42;
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
     res.send(JSON.stringify({
       id: '/', name, short_name: name.length > 14 ? (name.split(/\s+/).slice(0, 2).join(' ').length <= 14 ? name.split(/\s+/).slice(0, 2).join(' ') : name.split(/\s+/)[0]) : name,
       description: `${name}: ${s.business_type || 'Beauty Salon'}. Book, chat and see your visits.`,
       start_url: '/', scope: '/', display: 'standalone', background_color: main, theme_color: main,
-      icons: ['192', '512'].map(z => ({ src: `/icon-${z}.png?v=${v}`, sizes: `${z}x${z}`, type: 'image/png', purpose: 'any maskable' }))
+      icons: [...['192', '512'].map(z => ({ src: `/icon-${z}.png?v=${v}`, sizes: `${z}x${z}`, type: 'image/png', purpose: 'any' })), { src: `/icon-mask.png?v=${v}`, sizes: '512x512', type: 'image/png', purpose: 'maskable' }]
     }));
   }).catch(next);
 });
-app.get(['/icon-192.png', '/icon-512.png'], (req, res, next) => {
+app.get(['/icon-192.png', '/icon-512.png', '/icon-mask.png'], (req, res, next) => {
   pool.query('SELECT data, mime FROM brand_files WHERE key=$1', [req.path.slice(1, -4)]).then(r => {
     if (!r.rowCount) return next();
     res.setHeader('Content-Type', r.rows[0].mime);
@@ -186,29 +186,31 @@ function salonNow() {
 const toMins = t => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
 const toTime = n => String(Math.floor(n / 60)).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0');
 async function hoursSettings(q) {
-  const r = await q.query("SELECT key,value FROM salon_settings WHERE key IN ('opening_time','closing_time','slot_interval','closed_days','clients_at_once','whatsapp')");
+  const r = await q.query("SELECT key,value FROM salon_settings WHERE key IN ('opening_time','closing_time','slot_interval','closed_days','clients_at_once','book_any_time','whatsapp')");
   const s = Object.fromEntries(r.rows.map(x => [x.key, x.value]));
   return {
     open: toMins(s.opening_time || '09:00'), close: toMins(s.closing_time || '18:00'), step: Math.max(5, Number(s.slot_interval) || 30),
-    closed: (s.closed_days || '').split(',').filter(Boolean).map(Number), limit: Math.max(0, Number(s.clients_at_once) || 0), whatsapp: s.whatsapp || ''
+    closed: (s.closed_days || '').split(',').filter(Boolean).map(Number), limit: Math.max(0, Number(s.clients_at_once) || 0), anyTime: s.book_any_time !== '0', whatsapp: s.whatsapp || ''
   };
 }
 // The one place that decides which times a client can choose. Both the page and the booking itself use it.
+// slots = inside opening hours, extra = any other hour of the day or a closed day (only when the owner allows it)
 function freeTimes(date, minutes, h, booked, now) {
-  if (date < now.today) return { closed: false, slots: [] };
-  if (h.closed.includes(new Date(`${date}T12:00:00Z`).getUTCDay())) return { closed: true, slots: [] };
+  if (date < now.today) return { closed: false, slots: [], extra: [] };
+  const closed = h.closed.includes(new Date(`${date}T12:00:00Z`).getUTCDay());
+  if (closed && !h.anyTime) return { closed, slots: [], extra: [] };
   const last = Math.max(h.open, h.close - minutes); // work longer than the whole day can still start at opening
-  const slots = [];
-  for (let t = h.open; t <= last; t += h.step) {
+  const slots = [], extra = [];
+  for (let t = h.anyTime ? h.open % h.step : h.open; t <= (h.anyTime ? 1439 : last); t += h.step) {
     if (date === now.today && t <= now.mins) continue;
     if (h.limit) {
       const near = booked.map(b => { const a = toMins(b.time); return [a, a + Number(b.duration)]; }).filter(([a, z]) => t < z && a < t + minutes);
       // the busiest moment of the visit is always when somebody arrives
       if ([t, ...near.map(x => x[0]).filter(a => a > t)].some(m => near.filter(([a, z]) => a <= m && m < z).length >= h.limit)) continue;
     }
-    slots.push(toTime(t));
+    (!closed && t >= h.open && t <= last ? slots : extra).push(toTime(t));
   }
-  return { closed: false, slots };
+  return { closed, slots, extra };
 }
 function niceDate(d) {
   return new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${String(d).slice(0, 10)}T00:00:00Z`));
@@ -585,6 +587,7 @@ async function initDb() {
     )`);
   await pool.query('ALTER TABLE bookings ADD COLUMN IF NOT EXISTS full_price INTEGER');
   await pool.query('ALTER TABLE bookings ADD COLUMN IF NOT EXISTS offer_id TEXT');
+  await pool.query('ALTER TABLE bookings ADD COLUMN IF NOT EXISTS outside_hours BOOLEAN NOT NULL DEFAULT FALSE');
   await pool.query('CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages(from_user_id, to_user_id, created_at DESC)');
 
   for (const s of defaultServices) {
@@ -601,6 +604,7 @@ async function initDb() {
     ['closing_time', '18:00'],
     ['slot_interval', '30'],
     ['clients_at_once', '0'], // 0 = no limit
+    ['book_any_time', '1'], // clients may ask for any hour, open or closed
     ['closed_days', '0'],
     ['business_type', 'Beauty Salon'],
     ['tagline', 'Beauty, beautifully done.'],
@@ -660,11 +664,11 @@ const forgotLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardH
 const signupLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 40, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many sign-up attempts. Try again later.' } });
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '4.1' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '4.2' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
-  const r = await pool.query("SELECT key,value FROM salon_settings WHERE key IN ('salon_name','whatsapp','currency','timeZone','business_type','tagline','opening_time','closing_time','color_primary','color_accent','color_cream','logo_style','theme_mode','theme_client','theme_dash','theme_special','closed_days')");
+  const r = await pool.query("SELECT key,value FROM salon_settings WHERE key IN ('salon_name','whatsapp','currency','timeZone','business_type','tagline','opening_time','closing_time','color_primary','color_accent','color_cream','logo_style','theme_mode','theme_client','theme_dash','theme_special','closed_days','icon_style')");
   const logo = await pool.query("SELECT updated_at FROM brand_files WHERE key='logo'");
   const s = Object.fromEntries(r.rows.map(x => [x.key, x.value]));
   res.json({
@@ -683,6 +687,7 @@ app.get('/api/config', asyncRoute(async (req, res) => {
     themeClient: s.theme_client || 'emerald',
     themeDash: s.theme_dash || 'navy',
     themeSpecial: s.theme_special || 'plum',
+    iconStyle: s.icon_style || '1',
     closedDays: s.closed_days ?? '',
     logoUrl: logo.rowCount ? '/api/logo?v=' + new Date(logo.rows[0].updated_at).getTime() : ''
   });
@@ -899,14 +904,15 @@ app.post('/api/bookings', requireAuth, bookingLimiter, asyncRoute(async (req, re
     const booked = await client.query("SELECT user_id, service_id, appointment_time::text AS time, duration FROM bookings WHERE appointment_date=$1 AND status IN ('Requested','Confirmed')", [date]);
     if (userId && booked.rows.some(b => b.user_id === userId && b.service_id === svc.id && b.time.slice(0, 5) === time)) return stop(409, 'You already have this booking. See it under Bookings.');
     const free = freeTimes(date, Number(svc.duration), hours, booked.rows, now);
-    if (free.closed) return stop(400, 'We are closed on this day. Choose another day.', { code: 'time' });
-    if (!free.slots.includes(time)) return stop(409, 'That time is not free any more. Please choose another time.', { code: 'time' });
+    const outside = free.extra.includes(time);
+    if (free.closed && !outside) return stop(400, 'We are closed on this day. Choose another day.', { code: 'time' });
+    if (!outside && !free.slots.includes(time)) return stop(409, 'That time is not free any more. Please choose another time.', { code: 'time' });
     const offer = (await liveOffers(client, now.today)).get(svc.id);
     const price = offer ? offer.offer_price : svc.price;
     // The client always pays the price that was on the screen
     if (req.body.price !== undefined && Number(req.body.price) !== price) return stop(409, `The price is now ${salon.currency} ${Number(price).toLocaleString('en-KE')}. Please check it and book again.`, { code: 'price' });
     const id = 'PB-' + crypto.randomBytes(5).toString('hex').toUpperCase();
-    const inserted = await client.query(`INSERT INTO bookings(id,user_id,customer_name,phone,service_id,service_name,price,duration,appointment_date,appointment_time,notes,full_price,offer_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id,customer_name,phone,service_name,price,full_price,duration,appointment_date,appointment_time,notes,status,created_at`, [id, userId, name, phone, svc.id, svc.name, price, svc.duration, date, time, notes, offer ? svc.price : null, offer ? offer.id : null]);
+    const inserted = await client.query(`INSERT INTO bookings(id,user_id,customer_name,phone,service_id,service_name,price,duration,appointment_date,appointment_time,notes,full_price,offer_id,outside_hours) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id,customer_name,phone,service_name,price,full_price,outside_hours,duration,appointment_date,appointment_time,notes,status,created_at`, [id, userId, name, phone, svc.id, svc.name, price, svc.duration, date, time, notes, offer ? svc.price : null, offer ? offer.id : null, outside]);
     await client.query('COMMIT');
     const whatsapp = hours.whatsapp || salon.whatsapp;
     res.status(201).json({
@@ -933,7 +939,8 @@ app.get('/api/availability', asyncRoute(async (req, res) => {
   const sr = await pool.query('SELECT duration FROM services WHERE id=$1 AND active=TRUE', [cleanText(req.query.service, 80)]);
   if (!sr.rowCount) return res.status(400).json({ error: 'Choose a service.' });
   const [hours, booked] = await Promise.all([hoursSettings(pool), pool.query("SELECT appointment_time::text AS time,duration FROM bookings WHERE appointment_date=$1 AND status IN ('Requested','Confirmed')", [date])]);
-  res.json({ ...freeTimes(date, Number(sr.rows[0].duration), hours, booked.rows, salonNow()), openingTime: toTime(hours.open), closingTime: toTime(hours.close) });
+  const free = freeTimes(date, Number(sr.rows[0].duration), hours, booked.rows, salonNow());
+  res.json({ closed: free.closed && !free.extra.length, slots: [...free.slots, ...free.extra].sort(), openingTime: toTime(hours.open), closingTime: toTime(hours.close) });
 }));
 
 // The next 30 days with their free times, so the app can open on the first day that really has one
@@ -947,7 +954,7 @@ app.get('/api/availability/days', requireAuth, asyncRoute(async (req, res) => {
     const date = d.toISOString().slice(0, 10);
     return { date, ...freeTimes(date, Number(sr.rows[0].duration), hours, booked.rows.filter(b => b.date === date), now) };
   });
-  res.json({ today: now.today, days, closingTime: toTime(hours.close) });
+  res.json({ today: now.today, days, openingTime: toTime(hours.open), closingTime: toTime(hours.close) });
 }));
 
 app.get('/api/my/bookings', requireAuth, asyncRoute(async (req, res) => {
@@ -1243,7 +1250,7 @@ app.get('/api/admin/settings', requireAdmin, asyncRoute(async (req, res) => {
 }));
 
 app.patch('/api/admin/settings', requireAdmin, asyncRoute(async (req, res) => {
-const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot_interval', 'clients_at_once', 'closed_days', 'business_type', 'tagline', 'color_primary', 'color_accent', 'color_cream', 'logo_style', 'theme_mode', 'theme_client', 'theme_dash', 'theme_special'];
+const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot_interval', 'clients_at_once', 'book_any_time', 'closed_days', 'business_type', 'tagline', 'color_primary', 'color_accent', 'color_cream', 'logo_style', 'theme_mode', 'theme_client', 'theme_dash', 'theme_special'];
   const updates = [];
   for (const k of allowed) {
     if (req.body[k] === undefined) continue;
@@ -1251,6 +1258,7 @@ const allowed = ['salon_name', 'whatsapp', 'opening_time', 'closing_time', 'slot
     if (k === 'whatsapp' && v && !/^\+?[0-9]{9,15}$/.test(v.replace(/[\s()-]/g, ''))) return res.status(400).json({ error: 'WhatsApp must be international digits only.' });
     if (['opening_time', 'closing_time'].includes(k) && !validTime(v)) return res.status(400).json({ error: 'Times must be HH:MM.' });
     if (k === 'slot_interval' && (!Number.isInteger(Number(v)) || Number(v) < 5 || Number(v) > 120)) return res.status(400).json({ error: 'Slot interval must be 5–120 minutes.' });
+    if (k === 'book_any_time' && !['0', '1'].includes(v)) return res.status(400).json({ error: 'Choose yes or no for any time.' });
     if (k === 'clients_at_once' && (!/^\d{1,2}$/.test(v) || Number(v) > 50)) return res.status(400).json({ error: 'Clients at the same time must be 0 to 50.' });
     if (k === 'closed_days' && !/^(?:[0-6](?:,[0-6])*)?$/.test(v)) return res.status(400).json({ error: 'Closed days must be 0-6 comma-separated.' });
     if (k.startsWith('theme_') && k !== 'theme_mode' && !THEME_MAIN[v] && !/^#[0-9a-f]{6}$/i.test(v)) return res.status(400).json({ error: 'Choose one of the colours.' });
@@ -1280,10 +1288,11 @@ app.get('/api/logo', asyncRoute(async (req, res) => {
 }));
 app.post('/api/admin/brand/:key', requireAdmin, uploadMiddleware, asyncRoute(async (req, res) => {
   const key = cleanText(req.params.key, 20);
-  if (!['logo', 'icon-192', 'icon-512'].includes(key)) return res.status(404).json({ error: 'Not found.' });
+  if (!['logo', 'icon-192', 'icon-512', 'icon-mask'].includes(key)) return res.status(404).json({ error: 'Not found.' });
   if (!req.file || req.file.mimetype !== 'image/png') return res.status(400).json({ error: 'Choose a picture.' });
   if (req.file.size > 2 * 1024 * 1024) return res.status(400).json({ error: 'That picture is too large.' });
   await pool.query('INSERT INTO brand_files(key,mime,data) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET mime=EXCLUDED.mime, data=EXCLUDED.data, updated_at=NOW()', [key, 'image/png', req.file.buffer]);
+  if (key === 'icon-mask') await pool.query("INSERT INTO salon_settings(key,value) VALUES('icon_style','2') ON CONFLICT(key) DO UPDATE SET value='2'"); // the last one sent
   res.json({ ok: true });
 }));
 app.delete('/api/admin/brand/logo', requireAdmin, asyncRoute(async (req, res) => {

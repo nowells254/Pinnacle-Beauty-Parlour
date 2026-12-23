@@ -92,6 +92,7 @@ function openDash() {
   history.replaceState({ tab: first }, '');
   goTab(first, false);
   checkUnread();
+  if (user.role === 'admin' && config.iconStyle !== '2') saveAppIcons().catch(() => {}); // draw the newer icon once
   api('/api/profile').then(p => {
     if (!user) return;
     Object.assign(user, { fullName: p.full_name || user.fullName, avatarUrl: p.avatar_url || '', email: p.email || '', phone: p.phone || '' });
@@ -261,7 +262,7 @@ async function renderAdminBookings(host) {
       const main = b.status === 'Requested' ? ['Confirmed', 'Confirm'] : b.status === 'Confirmed' ? ['Completed', 'Complete'] : null;
       return `<article class="bk">
         <div class="date"><span>${s.m}</span><strong>${s.n}</strong></div>
-        <div class="bk-main"><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${priceText(b.price)}${b.full_price != null ? ` (offer, normally ${priceText(b.full_price)})` : ''}</span><span>${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}, ${esc(b.phone)}</span>${together(b)}${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div>
+        <div class="bk-main"><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${priceText(b.price)}${b.full_price != null ? ` (offer, normally ${priceText(b.full_price)})` : ''}</span><span>${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}, ${esc(b.phone)}</span>${b.outside_hours && live(b) ? '<span class="same">Outside your opening hours</span>' : ''}${together(b)}${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div>
         ${pill(b.status)}
         <div class="bk-act">${main ? `<button type="button" class="btn btn-main" data-set="${main[0]}" data-id="${esc(b.id)}">${main[1]}</button>` : ''}
         ${moreMenu(b.customer_name, [
@@ -478,6 +479,7 @@ async function renderSettings(host) {
           <label>Offer a new time every<select name="slot_interval">${[...new Set([15, 30, 45, 60, Number(s.slot_interval) || 30])].sort((a, b) => a - b).map(n => `<option value="${n}" ${Number(s.slot_interval) === n ? 'selected' : ''}>${n} minutes</option>`).join('')}</select></label>
           <label>How many clients can come at the same time?<select name="clients_at_once"><option value="0">No limit</option>${[...new Set([1, 2, 3, 4, 5, 6, 8, 10, 15, 20, Number(s.clients_at_once) || 1])].sort((a, b) => a - b).map(n => `<option value="${n}" ${Number(s.clients_at_once) === n ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
           <p class="quiet">With no limit, clients can always choose a time and you confirm each booking. With a number, a time disappears when it is full.</p>
+          <label class="tickbox"><input type="checkbox" name="book_any_time" ${s.book_any_time === '0' ? '' : 'checked'}> Clients can ask for any time, even when you are closed</label>
           <fieldset><legend>Days you are closed</legend><div class="checks">${days.map((d, i) => `<label><input type="checkbox" name="closed" value="${i}" ${closed.includes(String(i)) ? 'checked' : ''}><span>${d}</span></label>`).join('')}</div></fieldset>
         </section>
       </div>
@@ -536,6 +538,7 @@ async function renderSettings(host) {
     try {
       const body = { theme_client: draft.themeClient, theme_dash: draft.themeDash, theme_special: draft.themeSpecial, closed_days: [...f.querySelectorAll('[name=closed]:checked')].map(x => x.value).join(',') };
       ['salon_name', 'business_type', 'tagline', 'whatsapp', 'opening_time', 'closing_time', 'slot_interval', 'clients_at_once'].forEach(k => { body[k] = f[k].value.trim(); });
+      body.book_any_time = f.book_any_time.checked ? '1' : '0';
       await api('/api/admin/settings', { method: 'PATCH', body: JSON.stringify(body) });
       if (logoFile) await uploadFormFile('/api/admin/brand/logo', logoFile);
       else if (dropLogo) await api('/api/admin/brand/logo', { method: 'DELETE' });
@@ -600,11 +603,11 @@ async function renderBook(host) {
   $('#boList').addEventListener('click', e => { const b = e.target.closest('[data-s]'); if (b) bookSheet(services.find(s => s.id === b.dataset.s)); });
 }
 function bookSheet(s) {
-  let days = [], day = '', time = '';
+  let days = [], day = '', time = '', open = '';
   const about = () => `${priceHtml(s)}, about ${duration(s.duration)}${s.offer_price != null ? `. Offer price. ${esc(untilText(s.offer_ends))}` : ''}`;
   const box = openSheet('Choose a time', `<form class="form book-form"><div class="chosen"><strong>${esc(s.name)}</strong><span id="boPrice">${about()}</span></div>
     <div><span class="lab">Day</span><div class="days" id="boDays"></div></div>
-    <div><span class="lab" id="boTimeLab">Time</span><p class="quiet" id="boNote" aria-live="polite">Looking for free times</p><div class="times" id="boTimes"></div></div>
+    <div><span class="lab" id="boTimeLab">Time</span><p class="quiet" id="boNote" aria-live="polite">Looking for free times</p><div id="boTimes"></div></div>
     <div class="pair"><label>Your name<input name="who" required minlength="2" maxlength="100" value="${esc(user.fullName || '')}"></label><label>Phone number<input name="tel" type="tel" required value="${esc(user.phone || '')}"></label></div>
     <label>Notes, if any<textarea name="notes" rows="2" maxlength="500" placeholder="${esc(KINDS[kindOf(config.businessType)].notes)}"></textarea></label>
     <div class="feedback" id="boFb" aria-live="polite"></div><button type="submit" class="btn btn-main big">Book</button><p class="quiet">Pay when you come. We will confirm your booking.</p></form>`);
@@ -616,21 +619,26 @@ function bookSheet(s) {
     f.querySelectorAll('[data-d]').forEach(b => b.setAttribute('aria-pressed', b.dataset.d === d));
     const w = dayWord(d);
     $('#boTimeLab').textContent = w === 'Today' ? 'Time today' : w === 'Tomorrow' ? 'Time tomorrow' : `Time on ${w}`;
-    $('#boTimes').innerHTML = x.slots.map(v => `<button type="button" data-t="${v}">${v}</button>`).join('');
+    const block = (title, l) => l.length ? `${title ? `<p class="times-lab">${title}</p>` : ''}<div class="times">${l.map(v => `<button type="button" data-t="${v}">${v}</button>`).join('')}</div>` : '';
+    const more = x.extra || [];
+    $('#boTimes').innerHTML = x.closed ? `<p class="quiet">We are usually closed on this day. Ask for a time and we will tell you if we can serve you.</p>${block('', more)}`
+      : block(more.length && x.slots.length ? 'When we are open' : '', x.slots) + (more.length ? `<p class="quiet">${x.slots.length ? 'You can also ask for a time' : 'The times left today are'} outside our usual hours. We will tell you if we can serve you.</p>` : '') + block('Before we open', more.filter(v => v < open)) + block('Later in the day', more.filter(v => v >= open));
   };
   // Opens on the first day that really has a free time, never on an empty one
   const load = async keep => {
     try {
       const r = await api(`/api/availability/days?service=${encodeURIComponent(s.id)}`);
       if (!here()) return;
-      days = r.days;
-      const first = days.find(d => d.slots.length);
-      $('#boDays').innerHTML = days.filter(d => !d.closed).map(d => { const x = shortDay(d.date); return `<button type="button" data-d="${d.date}" ${d.slots.length ? '' : 'disabled'}><span>${d.date === r.today ? 'Today' : x.w.slice(0, 3)}</span><strong>${x.n}</strong><span>${d.slots.length ? x.m : d.date === r.today ? 'No time' : 'Full'}</span></button>`; }).join('');
+      days = r.days; open = r.openingTime;
+      const any = d => d.slots.length + (d.extra || []).length;
+      const first = days.find(d => d.slots.length) || days.find(any);
+      $('#boDays').innerHTML = days.filter(d => !d.closed || any(d)).map(d => { const x = shortDay(d.date); return `<button type="button" data-d="${d.date}" ${any(d) ? '' : 'disabled'}><span>${d.date === r.today ? 'Today' : x.w.slice(0, 3)}</span><strong>${x.n}</strong><span>${any(d) ? x.m : d.date === r.today ? 'No time' : 'Full'}</span></button>`; }).join('');
       const note = $('#boNote');
       if (!first) { note.textContent = 'There is no free time in the next 30 days. Please send us a message.'; $('#boTimes').innerHTML = ''; return; }
       const t0 = days[0];
-      note.textContent = t0.slots.length ? '' : `${t0.closed ? 'We are closed today.' : 'There is no time left today for this.'} The next free day is ${dayWord(first.date) === 'Tomorrow' ? 'tomorrow' : dayWord(first.date)}.`;
-      pickDay(keep && days.find(d => d.date === keep)?.slots.length ? keep : first.date);
+      note.textContent = t0.slots.length || first === t0 ? '' : `${t0.closed ? 'We are closed today.' : 'There is no time left in our usual hours today.'} The next open day is ${dayWord(first.date) === 'Tomorrow' ? 'tomorrow' : dayWord(first.date)}.${any(t0) ? ' You can still tap Today to ask for a late time.' : ''}`;
+      const kept = keep && days.find(d => d.date === keep);
+      pickDay(kept && any(kept) ? keep : first.date);
       f.querySelector('[data-d][aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     } catch (e) {
       if (!here()) return;
@@ -649,7 +657,7 @@ function bookSheet(s) {
     go.disabled = true;
     try {
       const d = await api('/api/bookings', { method: 'POST', body: JSON.stringify({ name: f.who.value.trim(), phone: f.tel.value.trim(), service: s.id, date: day, time, price: priceNow(s), notes: f.notes.value.trim() }) });
-      closeSheet(); goTab('mybookings'); showSuccess(d, `${s.name}, ${dayWord(day)} at ${time}.`);
+      closeSheet(); goTab('mybookings'); showSuccess(d, `${s.name}, ${dayWord(day)} at ${time}.${d.booking?.outside_hours ? ' This is outside our usual hours, so please wait for our answer before you come.' : ''}`);
     } catch (err) {
       if (err.code === 'price') {
         services = await api('/api/services').catch(() => services);

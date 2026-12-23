@@ -216,12 +216,24 @@ function toPng(src, size, { background = null, inset = 0 } = {}) {
     img.src = src;
   });
 }
+// The icon on phones and computers: the ring and symbol, with the business name under it
+function appIconSvg({ name, type, pal, size, mask = false }) {
+  const sym = SYMBOLS[kindOf(type)].replace(/GOLD/g, pal.gold).replace(/MAIN/g, pal.p);
+  const clean = String(name).trim().replace(/\s+/g, ' ');
+  const lines = clean.length <= 12 ? [clean] : splitName(clean).filter(Boolean);
+  const z = Math.max(10, Math.min(27, 170 / (Math.max(...lines.map(l => l.length)) * .5)));
+  const one = lines.length === 1, top = one ? 74 : 65;
+  const words = lines.map((l, i) => `<text x="100" y="${one ? 168 : 146 + i * 32}" fill="#fff" font-family="'Playfair Display',Georgia,Gelasio,serif" font-weight="700" font-size="${z.toFixed(1)}" text-anchor="middle"${l.length * z * .56 > 176 ? ' textLength="176" lengthAdjust="spacingAndGlyphs"' : ''}>${xml(l)}</text>`).join('');
+  // Phones cut the corners off, so there everything moves towards the middle
+  return `<svg width="${size}" height="${size}" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg"><rect width="200" height="200" fill="${pal.p}"/><g${mask ? ' transform="translate(32 32) scale(.68)"' : ''}><circle cx="100" cy="${top}" r="51" fill="none" stroke="${pal.gold}" stroke-width="3"/><g transform="translate(${100 - 50 * .82} ${top - 47 * .82}) scale(.82)">${sym}</g>${words}</g></svg>`;
+}
 async function saveAppIcons() {
   const pal = paletteOf(config.themeClient, 'emerald');
-  for (const z of [192, 512]) {
+  for (const [key, size, mask] of [['192', 192, false], ['512', 512, false], ['mask', 512, true]]) {
     const file = config.logoUrl
-      ? await toPng(config.logoUrl, z, { background: '#ffffff', inset: .1 })
-      : await toPng('data:image/svg+xml,' + encodeURIComponent(emblemSvg({ name: config.name, type: config.businessType, size: z, mini: true, square: true, pal })), z);
-    await uploadFormFile('/api/admin/brand/icon-' + z, file);
+      ? await toPng(config.logoUrl, size, { background: '#ffffff', inset: mask ? .2 : .1 })
+      : await toPng('data:image/svg+xml,' + encodeURIComponent(appIconSvg({ name: config.name, type: config.businessType, pal, size, mask })), size);
+    await uploadFormFile('/api/admin/brand/icon-' + key, file);
   }
+  config.iconStyle = '2';
 }

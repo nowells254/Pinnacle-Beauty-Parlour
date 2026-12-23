@@ -434,6 +434,10 @@ body:not(.booting) #splash { opacity: 0; visibility: hidden; }
 .bell { position: relative; flex: none; display: grid; place-items: center; width: 50px; height: 50px; margin-left: auto; border: 0; border-radius: 50%; background: #fff; color: var(--p); }
 .bell .badge { position: absolute; top: -4px; right: -4px; }
 .days button:disabled { background: transparent; border-style: dashed; color: var(--quiet); opacity: .75; cursor: default; }
+.times-lab { margin: 16px 0 8px; font-weight: 600; font-size: .95rem; }
+.times-lab:first-child { margin-top: 0; }
+#boTimes > .quiet { margin: 14px 0 10px; }
+#boTimes > .quiet:first-child { margin-top: 0; }
 #boNote:empty { display: none; }
 #boNote { margin: 0 0 10px; }
 .bk-main > span.same { color: #7a4d00 !important; font-weight: 600; }
