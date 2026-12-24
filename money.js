@@ -19,7 +19,7 @@ const EXPENSE_KINDS = ['Rent', 'Products', 'Electricity', 'Water', 'Internet and
 const OPEN_DAYS = 7; // a finished month closes by itself after the 7th of the next month
 
 module.exports = function money(app, x) {
-  const { receiptSeal, qrOf, pool, requireAuth, requireDesk, requireAdmin, asyncRoute, cleanText, validDate, validTime, salonNow, makeId, push, deskIds, tellClient, waNumber, salon, csvCell } = x;
+  const { need, unless, allowed, blocked, hidePhone, receiptSeal, qrOf, pool, requireAuth, requireDesk, requireAdmin, asyncRoute, cleanText, validDate, validTime, salonNow, makeId, push, deskIds, tellClient, waNumber, salon, csvCell } = x;
   const TZ = salon.timeZone.replace(/'/g, '');
   const local = c => `(${c} AT TIME ZONE '${TZ}')`;
   const kes = n => `${salon.currency} ${Number(n).toLocaleString('en-KE')}`;
@@ -159,7 +159,7 @@ module.exports = function money(app, x) {
     await tellClient(b, 'Payment received', `We received ${kes(p.amount + p.tip)} for ${b.service_name}${p.tip ? `, with a tip of ${kes(p.tip)}` : ''}. Receipt ${receiptNo(p.receipt)}.${left > 0 ? ` Left to pay: ${kes(left)}.` : ' Everything is paid. Thank you!'}`);
   }
   // The desk records money that came in
-  app.post('/api/desk/payments', requireDesk, route(async (req, res) => {
+  app.post('/api/desk/payments', need('pay'), route(async (req, res) => {
     const out = await change(async q => {
       const key = reqKey(req.body.key), again = await already(q, 'payments', key);
       if (again) return { p: again, b: await visit(q, again.booking_id), twice: true };
@@ -191,7 +191,7 @@ module.exports = function money(app, x) {
     res.json({ ways: list, deposit: deposit.on ? deposit.pct : 0 });
   }));
   // A client says "I have paid". It counts only after the salon confirms it.
-  app.post('/api/my/payments', requireAuth, x.payLimiter, route(async (req, res) => {
+  app.post('/api/my/payments', unless('payapp'), x.payLimiter, route(async (req, res) => {
     const out = await change(async q => {
       const key = reqKey(req.body.key), again = await already(q, 'payments', key);
       if (again) return { twice: true };
@@ -207,10 +207,10 @@ module.exports = function money(app, x) {
         [makeId('PAY'), key, b.id, b.status === 'Completed' ? 'payment' : 'deposit', amount, way.method, way.code, salonNow().today, req.user.id, req.user.fullName || 'Client']);
       return { b, amount };
     });
-    if (!out.twice) push(await deskIds(), { title: 'Payment to check', body: `${out.b.customer_name} says they paid ${kes(out.amount)} for ${out.b.service_name}`, tab: 'money' });
+    if (!out.twice) push(await deskIds(null, 'pay'), { title: 'Payment to check', body: `${out.b.customer_name} says they paid ${kes(out.amount)} for ${out.b.service_name}`, tab: 'money' });
     res.status(201).json({ ok: true });
   }));
-  app.post('/api/desk/payments/:id/confirm', requireDesk, route(async (req, res) => {
+  app.post('/api/desk/payments/:id/confirm', need('pay'), route(async (req, res) => {
     const out = await change(async q => {
       const p = (await q.query('SELECT * FROM payments WHERE id=$1 FOR UPDATE', [cleanText(req.params.id, 30)])).rows[0];
       if (!p || p.status !== 'waiting') throw fail(409, 'This payment was already checked.');
@@ -227,7 +227,7 @@ module.exports = function money(app, x) {
     res.json({ ok: true, id: out.p.id, receipt: receiptNo(out.p.receipt) });
   }));
   // Cancelling never deletes. The desk can only refuse payments that wait; a recorded one needs the owner.
-  app.post('/api/desk/payments/:id/cancel', requireDesk, route(async (req, res) => {
+  app.post('/api/desk/payments/:id/cancel', need('pay'), route(async (req, res) => {
     const reason = cleanText(req.body.reason, 200);
     if (reason.length < 3) throw fail(400, 'Write the reason.');
     const out = await change(async q => {
@@ -316,7 +316,7 @@ module.exports = function money(app, x) {
   // ---- Lists for the desk ----
   const PAY_COLS = `p.id, p.receipt, p.kind, p.status, p.amount, p.tip, p.method, p.code, p.day, p.note, p.by_name, p.cancel_reason, p.cancelled_by, p.created_at, p.booking_id,
     b.customer_name, b.service_name, b.appointment_date, b.appointment_time, b.status AS visit_status, b.price`;
-  app.get('/api/desk/money', requireDesk, route(async (req, res) => {
+  app.get('/api/desk/money', need('pay'), route(async (req, res) => {
     const today = salonNow().today, { start, ways } = await setupOf();
     const [waiting, taken, unpaid, lost, cash, due] = await Promise.all([
       pool.query(`SELECT ${PAY_COLS} FROM payments p JOIN bookings b ON b.id=p.booking_id WHERE p.status='waiting' ORDER BY p.created_at`),
@@ -327,7 +327,7 @@ module.exports = function money(app, x) {
       pool.query(`SELECT b.id, b.customer_name, b.service_name, b.price, b.worker_id, b.work_done_at, w.full_name AS worker_name, ${PAID} AS paid, ${WAITING} AS sent FROM bookings b LEFT JOIN users w ON w.id=b.worker_id WHERE b.status='Confirmed' AND b.queue_state='serving' AND b.price > ${PAID} ORDER BY b.work_done_at NULLS LAST, b.served_at`)
     ]);
     const nice = p => ({ ...p, receipt: p.receipt ? receiptNo(p.receipt) : '', way: METHODS[p.method] });
-    res.json({ today, waiting: waiting.rows.map(nice), taken: taken.rows.map(nice), owed: unpaid.rows, due: due.rows, lost: lost.rows, cash, ways: Object.keys(METHODS).filter(k => ways[k]?.on).map(k => ({ id: k, label: METHODS[k], mpesa: MPESA.includes(k) })) });
+    res.json({ today, waiting: waiting.rows.map(nice), taken: taken.rows.map(nice), owed: unpaid.rows.map(b => allowed(req.user, 'phones') ? b : { ...b, phone: '' }), due: due.rows, lost: lost.rows, cash: allowed(req.user, 'cash') ? cash : null, ways: Object.keys(METHODS).filter(k => ways[k]?.on).map(k => ({ id: k, label: METHODS[k], mpesa: MPESA.includes(k) })) });
   }));
 
   // ---- Cash in the drawer ----
@@ -342,7 +342,7 @@ module.exports = function money(app, x) {
     const m = r.rows[0], c = now.rows[0], opening = c ? c.opening : last.rows[0]?.left_in ?? 0, should = opening + m.money_in + m.shop - m.spent - m.paid_out;
     return { day, opening, in: m.money_in, shop: m.shop, out: m.spent + m.paid_out, should, counted: c ? c.counted : null, left: c ? c.left_in : null, difference: c ? c.counted - should : null, by: c?.by_name || '', note: c?.note || '' };
   }
-  app.post('/api/desk/cash', requireDesk, route(async (req, res) => {
+  app.post('/api/desk/cash', need('cash'), route(async (req, res) => {
     const day = salonNow().today, opening = whole(req.body.opening), counted = whole(req.body.counted), left = whole(req.body.left);
     if (!(opening >= 0) || !(counted >= 0) || !(left >= 0)) throw fail(400, 'Write all three amounts in whole numbers. Use 0 if there is none.');
     if (left > counted) throw fail(400, 'You cannot leave more in the drawer than you counted.');
@@ -356,7 +356,7 @@ module.exports = function money(app, x) {
   }));
 
   // ---- Expenses and money given to workers ----
-  app.post('/api/admin/expenses', requireAdmin, route(async (req, res) => {
+  app.post('/api/admin/expenses', need('expenses'), route(async (req, res) => {
     await change(async q => {
       const key = reqKey(req.body.key);
       if (await already(q, 'expenses', key)) return;
@@ -461,7 +461,7 @@ module.exports = function money(app, x) {
     for (const u of now) for (let m = u.salary_from; m <= upTo; m = nextMonth(m)) if (!have.has(m + u.id)) kept.push({ month: m, worker_id: u.id, worker_name: u.full_name || 'Worker', amount: u.salary });
     return kept;
   }
-  app.get('/api/my/earnings', requireAuth, route(async (req, res) => {
+  app.get('/api/my/earnings', unless('earnings'), route(async (req, res) => {
     if (req.user.role === 'client') throw fail(403, 'Only for workers.');
     const today = salonNow().today, month = monthOf(today);
     const [e, list, out, sal] = await Promise.all([
@@ -562,7 +562,12 @@ module.exports = function money(app, x) {
     const from = kind === 'week' ? mondayOf(at) : at;
     return { ...await steady(q => report(q, from, kind === 'week' ? addDays(from, 6) : at)), kind };
   }
-  app.get('/api/admin/money', requireAdmin, route(async (req, res) => { await autoClose(); res.json(await period(req.query)); }));
+  app.get('/api/admin/money', need('money', 'expenses'), route(async (req, res) => { await autoClose();
+    const r = await period(req.query);
+    if (allowed(req.user, 'money')) return res.json(r);
+    // Only expenses: no income, no profit and nothing about pay
+    res.json({ from: r.from, to: r.to, kind: r.kind, closed: r.closed, expenses: r.expenses, byExpense: r.byExpense, totals: { expenses: r.totals.expenses } });
+  }));
 
   // ---- Closing a month ----
   async function firstMonth(q) { return monthOf((await q.query(`SELECT LEAST((SELECT MIN(day) FROM payments), (SELECT MIN(day) FROM expenses), (SELECT MIN(day) FROM payouts), ${local("(SELECT (value #>> '{}')::timestamptz FROM money_setup WHERE key='start')")}::date) AS d`)).rows[0].d); }
@@ -675,7 +680,7 @@ module.exports = function money(app, x) {
     if (r.cancelled.length) table('Cancelled records, not counted', [{ t: 'Day', w: 2 }, { t: 'What', w: 1.6 }, { t: 'Who or what for', w: 3.4 }, { t: 'Receipt', w: 1.4 }, { t: 'Amount', w: 1.6, right: true }, { t: 'Reason', w: 5 }], r.cancelled.map(c => ({ c: [shortDate(c.day), c.what, c.who, c.receipt, num(c.amount), c.reason] })));
     end(`${r.closed ? 'Closed month, final record' : madeOn()}. ${r.agree ? 'All totals were counted twice and agree.' : 'WARNING: the totals do not agree.'}`, !r.agree);
   }
-  app.get('/api/admin/money/file', requireAdmin, route(async (req, res) => {
+  app.get('/api/admin/money/file', need('money'), route(async (req, res) => {
     const r = await period(req.query);
     if (req.query.type !== 'csv') return pdfReport(r, await brand(), res);
     const T = r.totals, row = a => a.map(csvCell).join(',');
@@ -694,11 +699,14 @@ module.exports = function money(app, x) {
     const p = (await pool.query(`SELECT ${PAY_COLS}, b.user_id, b.phone, w.full_name AS worker_name, ${local('p.created_at')}::text AS at,
         (SELECT COALESCE(SUM(amount),0)::int FROM payments o WHERE o.booking_id=b.id AND o.status='ok' AND o.receipt <= p.receipt) AS paid_so_far
       FROM payments p JOIN bookings b ON b.id=p.booking_id LEFT JOIN users w ON w.id=b.worker_id WHERE p.id=$1 AND p.receipt IS NOT NULL`, [id])).rows[0];
-    if (!p || (p.user_id !== user.id && !['admin', 'reception'].includes(user.role))) throw fail(404, 'Receipt not found.');
+    const mine = p && p.user_id === user.id, desk = allowed(user, 'pay', 'money');
+    if (!p || (!mine && !desk)) throw fail(404, 'Receipt not found.');
+    if (!desk && blocked(user, 'receipts')) throw fail(403, 'The salon gives receipts at the desk.');
+    const open = mine || allowed(user, 'phones');
     const b = await brand();
-    const v = { id: p.id, no: receiptNo(p.receipt), business: b.name, businessPhone: b.phone, client: p.customer_name, service: p.service_name, worker: p.worker_name || '', day: `${dayName(p.day)} ${shortDate(p.day)}`, visit: `${shortDate(p.appointment_date)} at ${String(p.appointment_time).slice(0, 5)}`,
+    const v = { id: p.id, no: receiptNo(p.receipt), business: b.name, businessPhone: b.phone, client: p.customer_name, clientPhone: open ? p.phone || '' : hidePhone(p.phone), service: p.service_name, worker: p.worker_name || '', day: `${dayName(p.day)} ${shortDate(p.day)}`, visit: `${shortDate(p.appointment_date)} at ${String(p.appointment_time).slice(0, 5)}`,
       price: p.price, amount: p.amount, tip: p.tip, way: METHODS[p.method], code: p.code, left: Math.max(0, p.price - p.paid_so_far), kind: p.kind, cancelled: p.status === 'cancelled', by: p.by_name, currency: salon.currency };
-    if (['admin', 'reception'].includes(user.role) && p.phone) v.whatsapp = `https://wa.me/${waNumber(p.phone)}`;
+    if (desk && open && p.phone) v.whatsapp = `https://wa.me/${waNumber(p.phone)}`;
     return v;
   }
   // The code and square that anybody can scan to see the salon's own record
@@ -721,6 +729,6 @@ module.exports = function money(app, x) {
     const ready = last >= await firstMonth(pool) && !(await pool.query('SELECT 1 FROM closed_months WHERE month=$1', [last])).rowCount;
     res.json({ ...t, ...o, ready: ready ? monthName(last) : '' });
   }));
-  const tools = { pool, requireDesk, requireAdmin, cleanText, validDate, validMonth, salonNow, makeId, push, waNumber, salon, csvCell, kes, whole, fail, addDays, monthOf, monthEnd, mondayOf, dayName, shortDate, monthName, change, route, inTurn, steady, mustBeOpen, setupOf, METHODS, MPESA, readWay, reqKey, sameCode, brand, paper, madeOn, stampOf, shortName, num, less };
+  const tools = { need, allowed, hidePhone, pool, requireDesk, requireAdmin, cleanText, validDate, validMonth, salonNow, makeId, push, waNumber, salon, csvCell, kes, whole, fail, addDays, monthOf, monthEnd, mondayOf, dayName, shortDate, monthName, change, route, inTurn, steady, mustBeOpen, setupOf, METHODS, MPESA, readWay, reqKey, sameCode, brand, paper, madeOn, stampOf, shortName, num, less };
   return { tools, checkReceipt, hooks, owed, setup, completed, beforeLeaving, mineOf, hasMoney, EXPENSE_KINDS, PAID, WAITING, startOf: async () => (await setupOf()).start, waitingCount: async () => (await pool.query(`SELECT (SELECT COUNT(*)::int FROM payments WHERE status='waiting') + (SELECT COUNT(*)::int FROM bookings b WHERE b.status='Confirmed' AND b.queue_state='serving' AND b.price > ${PAID} + ${WAITING}) AS n`)).rows[0].n };
 };

@@ -9,7 +9,7 @@
 //  5. A sale keeps the name, price and cost of that day, so later changes never touch old records.
 // ---------------------------------------------------------------------------
 module.exports = function shop(app, t) {
-  const { pool, requireDesk, requireAdmin, cleanText, validDate, salonNow, makeId, push, waNumber, salon, csvCell, kes, whole, fail, addDays, monthOf, monthEnd, mondayOf, dayName, shortDate, monthName, change, route, inTurn, steady, mustBeOpen, setupOf, METHODS, MPESA, readWay, reqKey, sameCode, brand, paper, madeOn, stampOf, shortName, num, less } = t;
+  const { need, allowed, hidePhone, pool, requireAdmin, cleanText, validDate, salonNow, makeId, push, waNumber, salon, csvCell, kes, whole, fail, addDays, monthOf, monthEnd, mondayOf, dayName, shortDate, monthName, change, route, inTurn, steady, mustBeOpen, setupOf, METHODS, MPESA, readWay, reqKey, sameCode, brand, paper, madeOn, stampOf, shortName, num, less } = t;
   const OUT = ['Expired', 'Damaged', 'Used in the salon', 'Lost or stolen', 'Given for free', 'Counted wrong'];
   const no = n => 'S-' + String(n).padStart(5, '0');
   const full = i => [i.name, i.size].filter(Boolean).join(' ');
@@ -52,8 +52,8 @@ module.exports = function shop(app, t) {
   }
   const niceSale = s => ({ id: s.id, receipt: no(s.receipt), day: s.day, at: s.created_at, buyer: s.buyer, way: METHODS[s.method], code: s.code, total: s.total, by: s.by_name, status: s.status, reason: s.cancel_reason, what: s.what });
   const WHAT = "(SELECT STRING_AGG(l.qty || ' x ' || l.name, ', ' ORDER BY l.n) FROM shop_lines l WHERE l.sale_id=s.id) AS what";
-  app.get('/api/desk/shop', requireDesk, route(async (req, res) => {
-    const today = salonNow().today, { ways } = await setupOf(), [items, sales] = await Promise.all([itemsNow(pool, req.user.role === 'admin'), pool.query(`SELECT s.*, ${WHAT} FROM shop_sales s WHERE day=$1 ORDER BY receipt DESC`, [today])]);
+  app.get('/api/desk/shop', need('shop'), route(async (req, res) => {
+    const today = salonNow().today, { ways } = await setupOf(), [items, sales] = await Promise.all([itemsNow(pool, allowed(req.user, 'stock', 'shopmoney')), pool.query(`SELECT s.*, ${WHAT} FROM shop_sales s WHERE day=$1 ORDER BY receipt DESC`, [today])]);
     res.json({ today, items, reasons: OUT, sales: sales.rows.map(niceSale), ways: Object.keys(METHODS).filter(k => ways[k]?.on).map(k => ({ id: k, label: METHODS[k], mpesa: MPESA.includes(k) })) });
   }));
 
@@ -80,7 +80,7 @@ module.exports = function shop(app, t) {
     await q.query('INSERT INTO shop_stock(id,req_key,item_id,qty,left_qty,cost,made_on,expires_on,day,by_name) VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,$9)', [makeId('STK'), key, item, qty, cost, made, expires, today, user.fullName || 'Owner']);
   }
   const sameName = e => { if (e.code === '23505' && /shop_items_name/.test(e.constraint || '')) throw fail(409, 'You already have this item. Search for it and use "Add stock".'); throw e; };
-  app.post('/api/admin/shop/items', requireAdmin, route(async (req, res) => {
+  app.post('/api/admin/shop/items', need('items'), route(async (req, res) => {
     const id = await change(async q => {
       const key = reqKey(req.body.key), again = key && (await q.query('SELECT item_id FROM shop_stock WHERE req_key=$1', [key])).rows[0];
       if (again) return again.item_id;
@@ -92,7 +92,7 @@ module.exports = function shop(app, t) {
     res.status(201).json({ ok: true, id });
   }));
   const itemOf = async (q, id) => { const i = (await q.query('SELECT * FROM shop_items WHERE id=$1 FOR UPDATE', [cleanText(id, 30)])).rows[0]; if (!i) throw fail(404, 'Item not found.'); return i; };
-  app.patch('/api/admin/shop/items/:id', requireAdmin, route(async (req, res) => {
+  app.patch('/api/admin/shop/items/:id', need('items'), route(async (req, res) => {
     await change(async q => {
       const i = await itemOf(q, req.params.id);
       if (req.body.active === false) return q.query('UPDATE shop_items SET active=FALSE WHERE id=$1', [i.id]);
@@ -101,7 +101,7 @@ module.exports = function shop(app, t) {
     });
     res.json({ ok: true });
   }));
-  app.post('/api/admin/shop/items/:id/stock', requireAdmin, route(async (req, res) => {
+  app.post('/api/admin/shop/items/:id/stock', need('stock'), route(async (req, res) => {
     await change(async q => {
       const key = reqKey(req.body.key), i = await itemOf(q, req.params.id);
       if (key && (await q.query('SELECT 1 FROM shop_stock WHERE req_key=$1', [key])).rowCount) return;
@@ -110,7 +110,7 @@ module.exports = function shop(app, t) {
     res.status(201).json({ ok: true });
   }));
   const stockOf = async (q, id) => { const s = (await q.query('SELECT s.*, i.name, i.size, i.grp FROM shop_stock s JOIN shop_items i ON i.id=s.item_id WHERE s.id=$1 FOR UPDATE OF s', [cleanText(id, 30)])).rows[0]; if (!s) throw fail(404, 'Stock not found.'); return s; };
-  app.patch('/api/admin/shop/stock/:id', requireAdmin, route(async (req, res) => {
+  app.patch('/api/admin/shop/stock/:id', need('stock'), route(async (req, res) => {
     await change(async q => {
       const s = await stockOf(q, req.params.id), { made, expires } = readDates(req.body), cost = whole(req.body.cost === '' || req.body.cost == null ? 0 : req.body.cost);
       if (!(cost >= 0)) throw fail(400, 'Write the buying price of one piece in whole numbers.');
@@ -119,7 +119,7 @@ module.exports = function shop(app, t) {
     res.json({ ok: true });
   }));
   // Pieces that leave without a sale: expired, damaged, used on clients
-  app.post('/api/admin/shop/stock/:id/out', requireAdmin, route(async (req, res) => {
+  app.post('/api/admin/shop/stock/:id/out', need('stock'), route(async (req, res) => {
     await change(async q => {
       const key = reqKey(req.body.key);
       if (key && (await q.query('SELECT 1 FROM shop_outs WHERE req_key=$1', [key])).rowCount) return;
@@ -135,7 +135,7 @@ module.exports = function shop(app, t) {
   }));
 
   // ---- Selling ----
-  app.post('/api/desk/shop/sales', requireDesk, route(async (req, res) => {
+  app.post('/api/desk/shop/sales', need('sell'), route(async (req, res) => {
     const warn = [];
     const out = await change(async q => {
       const key = reqKey(req.body.key), again = key && (await q.query('SELECT * FROM shop_sales WHERE req_key=$1', [key])).rows[0];
@@ -210,8 +210,8 @@ module.exports = function shop(app, t) {
     const from = kind === 'month' ? monthOf(at) + '-01' : kind === 'week' ? mondayOf(at) : at, to = kind === 'month' ? monthEnd(monthOf(at)) : kind === 'week' ? addDays(from, 6) : at;
     return { ...await steady(q => report(q, from, to)), kind, closed: (await pool.query('SELECT 1 FROM closed_months WHERE month=$1', [monthOf(to)])).rowCount > 0 };
   }
-  app.get('/api/admin/shop/record', requireAdmin, route(async (req, res) => res.json(await period(req.query))));
-  app.get('/api/admin/shop/file', requireAdmin, route(async (req, res) => {
+  app.get('/api/admin/shop/record', need('shopmoney'), route(async (req, res) => res.json(await period(req.query))));
+  app.get('/api/admin/shop/file', need('shopmoney'), route(async (req, res) => {
     const r = await period(req.query), T = r.totals;
     const title = `Shop record, ${r.kind === 'month' ? monthName(monthOf(r.from)) : r.kind === 'week' ? `week of ${shortDate(r.from)} to ${shortDate(r.to)}` : `${dayName(r.from)} ${shortDate(r.from)}`}`, file = `shop-${r.kind === 'month' ? monthOf(r.from) : r.kind === 'week' ? `week-${r.from}` : r.from}`;
     if (req.query.type === 'csv') {
@@ -241,11 +241,11 @@ module.exports = function shop(app, t) {
   }));
 
   // ---- Receipts of the shop ----
-  app.get('/api/desk/shop/receipts/:id', requireDesk, route(async (req, res) => {
+  app.get('/api/desk/shop/receipts/:id', need('shop'), route(async (req, res) => {
     const s = (await pool.query('SELECT * FROM shop_sales WHERE id=$1', [cleanText(req.params.id, 30)])).rows[0];
     if (!s) throw fail(404, 'Receipt not found.');
     const b = await brand(), lines = (await pool.query('SELECT name, qty, price, amount FROM shop_lines WHERE sale_id=$1 ORDER BY n', [s.id])).rows;
-    res.json({ id: s.id, no: no(s.receipt), kind: 'shop', business: b.name, businessPhone: b.phone, client: s.buyer, items: lines, day: `${dayName(s.day)} ${shortDate(s.day)}`, amount: s.total, tip: 0, way: METHODS[s.method], code: s.code, left: 0, cancelled: s.status === 'cancelled', by: s.by_name, whatsapp: s.phone ? `https://wa.me/${waNumber(s.phone)}` : '', check: stampOf(req, no(s.receipt), s.id) });
+    res.json({ id: s.id, no: no(s.receipt), kind: 'shop', business: b.name, businessPhone: b.phone, client: s.buyer, clientPhone: allowed(req.user, 'phones', 'sell') ? s.phone : hidePhone(s.phone), items: lines, day: `${dayName(s.day)} ${shortDate(s.day)}`, amount: s.total, tip: 0, way: METHODS[s.method], code: s.code, left: 0, cancelled: s.status === 'cancelled', by: s.by_name, whatsapp: s.phone && allowed(req.user, 'phones', 'sell') ? `https://wa.me/${waNumber(s.phone)}` : '', check: stampOf(req, no(s.receipt), s.id) });
   }));
   async function checkReceipt(n) {
     const s = (await pool.query(`SELECT s.*, ${WHAT} FROM shop_sales s WHERE receipt=$1`, [n])).rows[0];

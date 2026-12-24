@@ -65,11 +65,11 @@ function appCount(n) {
 async function checkUnread() {
   if (!user) { unreadSeen = pendingSeen = topaySeen = ordersSeen = null; appCount(0); return; }
   try {
-    const { count, news = 0, pending = 0, topay = 0, orders = 0, total = 0, role, serves } = await api('/api/messages/unread-count');
+    const { count, news = 0, pending = 0, topay = 0, orders = 0, total = 0, role, serves, can: may, no } = await api('/api/messages/unread-count');
     if (!user) return;
     // The owner gave this person another position: show the right pages at once
     if (role && role !== user.role) {
-      user.role = role;
+      Object.assign(user, { role, serves: !!serves, can: may || [], no: no || [] });
       unreadSeen = pendingSeen = topaySeen = ordersSeen = null;
       closeSheet();
       openDash();
@@ -77,6 +77,18 @@ async function checkUnread() {
       return toast(role === 'client' ? 'Your position changed. Please read your messages.' : `You are now ${{ staff: 'a worker', reception: 'the receptionist', admin: 'an owner' }[role]}. Please read your messages.`);
     }
     if (serves !== undefined && !!user.serves !== serves) { user.serves = serves; renderDashTabs(); markTab(currentTab); }
+    // The owner changed a permission: the menu and the page follow at once
+    if (may && JSON.stringify([may, no]) !== JSON.stringify([user.can, user.no])) {
+      const first = !user.can?.length && !user.no?.length;
+      user.can = may; user.no = no;
+      renderDashTabs(); markTab(currentTab);
+      if (!first) {
+        if (!canOpen(currentTab) && currentTab !== 'join') { closeSheet(); goTab(homeTab(), false); }
+        else if ($('#sheet').classList.contains('hidden') && !['messages', 'profile'].includes(currentTab)) loadDashTab(currentTab);
+        toast('The owner changed what you can use');
+      }
+      return;
+    }
     appCount(total);
     $$('[data-badge=orders]').forEach(b => { b.textContent = orders; b.classList.toggle('hidden', !orders); });
     if (user.serves) {
@@ -135,6 +147,7 @@ async function renderMessages(host) {
           <textarea id="msgBody" rows="1" maxlength="2000" placeholder="Type a message" aria-label="Type a message"></textarea>
           <button type="submit" class="chat-send" id="sendMsg" aria-label="Send">${ic('send', 22)}</button>
         </form>
+        <p class="chat-shut">You can read messages here. Please call or visit us to answer.</p>
       </section>
     </div>`;
   const list = $('#msgList'), box = $('#msgBody'), status = $('#chatStatus');

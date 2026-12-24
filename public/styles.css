@@ -640,3 +640,19 @@ label.who input { width: 20px; min-height: 0; padding: 0; height: 20px; flex: no
 .form:has([name=role] option[value=reception]:checked) .does { display: none; }
 .shv, #shList { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .shv .rows > h2 { padding-top: 14px; }
+
+/* Permissions: what is switched off is hidden. The server refuses it too. */
+body[data-no~=book] :is([data-goto=book], [data-cat], [data-offer]), body[data-no~=move] [data-move], body[data-no~=cancel] [data-cancel], body[data-no~=payapp] [data-pay], body[data-no~=receipts] [data-receipt],
+body[data-no~=news] [data-goto=news], body[data-no~=gallery] [data-goto=gallery], body[data-no~=reviews] [data-goto=review], body[data-no~=write] .chat-write, body:not([data-no~=write]) .chat-shut,
+body[data-no~=duty] :is([data-on], [data-here], [data-duty]), body[data-no~=giveback] [data-free], body[data-no~=walkins] #addWalk,
+body[data-no~=confirm] :is([data-step=yes], [data-step=no], [data-step=missed], [data-set]), body[data-no~=reschedule] [data-move], body[data-no~=assign] [data-step=give], body[data-no~=pay] :is([data-topay], .queue [data-goto=money]), body[data-no~=sell] [data-a=sell] { display: none !important; }
+.chat-shut { margin: 0; padding: 14px 18px; text-align: center; color: var(--quiet); background: #fff; }
+.st { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+.perm.locked { opacity: .55; } .perm .bk-main span { color: var(--quiet); font-size: .93rem; } .perm .bk-main .same { color: #7a5410; } .switch:disabled { cursor: default; }
+/* Ready list of items */
+.pick-item { position: relative; } .pick-list { position: absolute; z-index: 5; left: 0; right: 0; top: 100%; max-height: 300px; overflow: auto; margin-top: 4px; padding: 6px; background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 14px 40px rgba(0, 0, 0, .18); }
+.pick-list p { margin: 0; padding: 10px 10px 4px; color: var(--quiet); font-size: .86rem; font-weight: 600; } .pick-list button { display: block; width: 100%; padding: 9px 10px; border: 0; border-radius: 10px; background: none; color: inherit; text-align: left; font: inherit; } .pick-list small { display: block; color: var(--quiet); }
+.pick-list button:hover, .pick-list button[aria-selected=true] { background: var(--soft); }
+#bottomNav { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+body[data-no~=book] section:has(> .cats), body[data-no~=comment] :is(.gal-like, .gal-comment-btn) { display: none !important; }
+#shSizes button { border: 1.5px solid var(--line); }

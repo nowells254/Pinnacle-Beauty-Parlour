@@ -110,8 +110,10 @@ function showCode(code, mustSave) {
   $('#codeDone').textContent = mustSave ? 'Continue' : 'Close';
   $('#codeModal').classList.remove('hidden');
 }
-function signedIn(d) {
-  user = { id: d.id, email: d.email || '', phone: d.phone || '', role: d.role, fullName: d.fullName || '' };
+async function signedIn(d) {
+  await checkAuth(); // who this is, with everything the owner switched on
+  // If the internet dropped just now, go on with what we know. The rest follows with the next check.
+  if (!user) user = { id: d.id, email: d.email || '', phone: d.phone || '', role: d.role, fullName: d.fullName || '', avatarUrl: '', serves: false, can: [], no: [] };
   closeAuth();
   $('#recoverHint')?.classList.add('hidden');
   setAppMode('app');
@@ -124,7 +126,7 @@ async function checkAuth() {
   try {
     const d = await api('/api/me');
     if (d.authenticated) {
-      user = { id: d.id, email: d.email || '', phone: d.phone || '', role: d.role, fullName: d.fullName || '', avatarUrl: d.avatarUrl || '', serves: !!d.serves };
+      user = { id: d.id, email: d.email || '', phone: d.phone || '', role: d.role, fullName: d.fullName || '', avatarUrl: d.avatarUrl || '', serves: !!d.serves, can: d.can || [], no: d.no || [] };
       keepCode();
     } else {
       user = null;
@@ -331,7 +333,7 @@ function bindEvents() {
     try {
       const d = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ login, password: e.target.password.value }) });
       e.target.reset();
-      signedIn(d);
+      await signedIn(d);
     } catch (err) {
       feedback(fb, err.message, true);
       hint.textContent = savedCode(login)
@@ -356,7 +358,7 @@ function bindEvents() {
         })
       });
       e.target.reset();
-      signedIn(d);
+      await signedIn(d);
       showCode(d.recoveryCode, true);
     } catch (err) { feedback(fb, err.message, true); }
   });
@@ -383,7 +385,7 @@ function bindEvents() {
         body: JSON.stringify({ login: e.target.login.value, code: e.target.code.value, password: e.target.password.value })
       });
       e.target.reset();
-      signedIn(d);
+      await signedIn(d);
       if (d.newCode) showCode(d.recoveryCode, true);
       toast('New password saved');
     } catch (err) { feedback(fb, err.message, true); }

@@ -3,9 +3,11 @@
 // RECEIPTS: drawn as one picture, so the words and amounts can't be edited like text.
 // The square code opens the salon's own record, which shows if somebody changed the picture.
 // ---------------------------------------------------------------------------
+// 254712345678 is written the way people say it: 0712 345 678
+const localPhone = v => { const m = String(v || '').replace(/[\s()-]/g, '').match(/^(?:\+?254|0)(\d{3})(\d{3})(\d{3})$/); return m ? `0${m[1]} ${m[2]} ${m[3]}` : String(v || ''); };
 const Receipt = {
   title: r => r.kind === 'refund' ? 'Money given back' : 'Receipt',
-  rows: r => [['Date', r.day], ['Client', r.client], ['Service', r.service], ['Worker', r.worker], ['Price', r.kind !== 'shop' && money(r.price)], ['Tip', r.tip && money(r.tip)], ['Paid with', `${r.way} ${r.code}`.trim()], ['Served by', r.kind === 'shop' && r.by]].filter(x => x[1]),
+  rows: r => [['Date', r.day], ['Client', r.client], ['Phone', localPhone(r.clientPhone)], ['Service', r.service], ['Worker', r.worker], ['Price', r.kind !== 'shop' && money(r.price)], ['Tip', r.tip && money(r.tip)], ['Paid with', `${r.way} ${r.code}`.trim()], ['Served by', r.kind === 'shop' && r.by]].filter(x => x[1]),
   sum: r => [r.kind === 'refund' ? 'Given back' : r.kind === 'deposit' ? 'Deposit paid' : 'Paid', money(Math.abs(r.amount))],
   stamp: r => r.cancelled ? 'CANCELLED' : r.kind === 'refund' ? 'GIVEN BACK' : r.left ? 'PART PAID' : 'PAID IN FULL',
   picture: src => new Promise(done => { const i = new Image(); i.onload = () => done(i); i.onerror = () => done(null); i.src = src; }),
@@ -32,7 +34,7 @@ const Receipt = {
     if (logo) { const s = 200, k = Math.min(s / logo.width, s / logo.height); g.drawImage(logo, W / 2 - logo.width * k / 2, 50, logo.width * k, logo.height * k); }
     let y = 318;
     names.forEach(n => { say(n, W / 2, y, `600 58px ${serif}`, '#fff', 'center'); y += 70; });
-    if (r.businessPhone) say(r.businessPhone, W / 2, y - 14, `500 32px ${sans}`, '#e6d3ad', 'center');
+    if (r.businessPhone) say(localPhone(r.businessPhone), W / 2, y - 14, `500 32px ${sans}`, '#e6d3ad', 'center');
     y = head + 108;
     say(this.title(r), P, y, `600 58px ${serif}`, G); say(r.no, W - P, y, `700 44px ${sans}`, INK, 'right');
     y += 40;
@@ -123,7 +125,7 @@ async function receiptSheet(id, url = '/api/receipts/') {
     png = new File([await Receipt.blob(cv, 'image/png')], `Receipt-${r.no}.png`, { type: 'image/png' });
   } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   if (!box.querySelector('.loading')) return; // another sheet was opened meanwhile
-  const desk = isDesk(), phone = Alerts.apple || /android/i.test(navigator.userAgent), share = phone && navigator.canShare?.({ files: [pdf] }), src = cv.toDataURL('image/jpeg', .9);
+  const desk = user.role !== 'client' && (isDesk() || url !== '/api/receipts/'), phone = Alerts.apple || /android/i.test(navigator.userAgent), share = phone && navigator.canShare?.({ files: [pdf] }), src = cv.toDataURL('image/jpeg', .9);
   const words = `${Receipt.title(r)} ${r.no}. ${Receipt.rows(r).map(x => x.join(': ')).join('. ')}. ${(r.items || []).map(l => `${l.qty} x ${l.name}, ${money(l.amount)}`).join('. ')} ${Receipt.sum(r).join(': ')}. ${r.left ? `Left to pay: ${money(r.left)}` : Receipt.stamp(r)}`;
   $('#sheetTitle').textContent = Receipt.title(r) + ' ' + r.no;
   box.innerHTML = `<div class="receipt"><img src="${src}" width="${cv.width}" height="${cv.height}" alt="${esc(words)}"></div>

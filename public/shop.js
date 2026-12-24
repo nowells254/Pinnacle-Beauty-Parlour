@@ -8,7 +8,7 @@ const pcs = n => `${n} piece${n === 1 ? '' : 's'}`;
 const shopReceipt = id => receiptSheet(id, '/api/desk/shop/receipts/');
 
 async function renderShop(host) {
-  const owner = user.role === 'admin', views = { items: ['Items', shopItems], today: ['Sold today', shopToday], ...(owner ? { record: ['Record', shopRecord] } : {}) };
+  const owner = user.role === 'admin', views = { items: ['Items', shopItems], today: ['Sold today', shopToday], ...(can('shopmoney') ? { record: ['Record', shopRecord] } : {}) };
   if (!views[shopView]) shopView = 'items';
   host.innerHTML = `<div class="chips scroll" id="shChips">${Object.entries(views).map(([k, v]) => `<button type="button" data-sv="${k}">${v[0]}</button>`).join('')}</div><div class="shv"></div>`;
   const show = async k => {
@@ -27,14 +27,14 @@ const expiryText = i => [i.nextExpiry && `<span class="${i.soon ? 'same' : ''}">
 
 async function shopItems(box, owner) {
   let d = await api('/api/desk/shop');
-  if (owner) $('#dashTools').innerHTML = '<button type="button" class="btn btn-main" id="shAdd">Add a new item</button>';
+  if (can('items')) $('#dashTools').innerHTML = '<button type="button" class="btn btn-main" id="shAdd">Add a new item</button>';
   const sets = { all: ['All', () => true], out: ['Out of stock', i => i.state === 'out'], low: ['Low', i => i.state === 'low'], exp: ['Expiring', i => i.soon || i.expired] };
   if (!sets[shopFilter]) shopFilter = 'all';
   box.innerHTML = `<div class="tools"><label class="find">${ic('search', 19)}<input id="shFind" type="search" placeholder="Search a name, a group or the sticker number" aria-label="Search items"></label></div><div class="chips" id="shSets"></div><div id="shList"></div>`;
   const draw = () => {
     const q = $('#shFind').value.trim().toLowerCase(), list = d.items.filter(i => q ? q.split(/\s+/).every(w => `${i.full} ${i.group} ${i.code}`.toLowerCase().includes(w)) : sets[shopFilter][1](i));
     $('#shSets').innerHTML = Object.entries(sets).map(([k, [n, f]]) => `<button type="button" data-f="${k}" aria-pressed="${!q && k === shopFilter}">${n} <b>${d.items.filter(f).length}</b></button>`).join('');
-    $('#shList').innerHTML = !d.items.length ? `<div class="empty">${owner ? 'No items yet. Tap "Add a new item" to record your first stock.' : 'No items yet. The owner records them.'}</div>` : !list.length ? '<div class="empty">Nothing matches.</div>'
+    $('#shList').innerHTML = !d.items.length ? `<div class="empty">${can('items') ? 'No items yet. Tap "Add a new item" to record your first stock.' : 'No items yet. The owner records them.'}</div>` : !list.length ? '<div class="empty">Nothing matches.</div>'
       : [...new Set(list.map(i => i.group))].map(g => `<section class="card rows"><h2>${esc(g)}</h2>${list.filter(i => i.group === g).map(i => `<article class="bk shop-it" data-id="${esc(i.id)}"><div class="bk-main"><strong>${esc(i.full)}</strong>${i.code ? `<span>Sticker number ${esc(i.code)}</span>` : ''}${expiryText(i)}</div>
         <div class="shop-num"><strong>${money(i.price)}</strong>${stateText(i)}</div><div class="bk-act"><button type="button" class="btn btn-main" data-a="sell" ${i.left ? '' : 'disabled'}>Sold</button><button type="button" class="btn btn-line" data-a="see">Stock</button></div></article>`).join('')}</section>`).join('');
   };
@@ -95,9 +95,10 @@ function sellSheet(d, first, done) {
 
 // ---- One item: every delivery with its dates ----
 function stockSheet(d, i, owner, done) {
+  const add = can('stock'), edit = can('items'), cost = can('stock') || can('shopmoney');
   const box = openSheet(i.full, `<div class="chosen"><strong>${money(i.price)}</strong><span>${pcs(i.left)} to sell${i.expired ? `, and ${i.expired} expired` : ''}. The app warns at ${i.low}.</span></div>
-    ${owner ? '<div class="row wrap sheet-row"><button type="button" class="btn btn-main" data-a="add">Add stock</button><button type="button" class="btn btn-soft" data-a="edit">Change price or name</button><button type="button" class="btn btn-line" data-a="hide">Stop selling it</button></div>' : ''}
-    ${i.stock.map(s => `<article class="stock ${s.left ? '' : 'gone'}" data-id="${esc(s.id)}"><strong>${s.left} of ${s.qty} left${s.expired && s.left ? ' <b class="tagx bad">Expired</b>' : ''}</strong><dl class="sums"><div><dt>Recorded</dt><dd>${shopDay(s.day)}</dd></div>${s.made ? `<div><dt>Made</dt><dd>${shopDay(s.made)}</dd></div>` : ''}${s.expires ? `<div><dt>Expires</dt><dd>${shopDay(s.expires)}</dd></div>` : ''}${owner ? `<div><dt>You bought it for</dt><dd>${s.cost ? `${money(s.cost)} each` : 'Not written'}</dd></div>` : ''}</dl>${owner ? `<div class="row wrap"><button type="button" class="btn btn-line" data-a="fix">Correct dates or cost</button>${s.left ? '<button type="button" class="btn btn-line" data-a="out">Take out</button>' : ''}</div>` : ''}</article>`).join('')}`);
+    ${add || edit ? `<div class="row wrap sheet-row">${add ? '<button type="button" class="btn btn-main" data-a="add">Add stock</button>' : ''}${edit ? '<button type="button" class="btn btn-soft" data-a="edit">Change price or name</button><button type="button" class="btn btn-line" data-a="hide">Stop selling it</button>' : ''}</div>` : ''}
+    ${i.stock.map(s => `<article class="stock ${s.left ? '' : 'gone'}" data-id="${esc(s.id)}"><strong>${s.left} of ${s.qty} left${s.expired && s.left ? ' <b class="tagx bad">Expired</b>' : ''}</strong><dl class="sums"><div><dt>Recorded</dt><dd>${shopDay(s.day)}</dd></div>${s.made ? `<div><dt>Made</dt><dd>${shopDay(s.made)}</dd></div>` : ''}${s.expires ? `<div><dt>Expires</dt><dd>${shopDay(s.expires)}</dd></div>` : ''}${cost ? `<div><dt>Bought for</dt><dd>${s.cost ? `${money(s.cost)} each` : 'Not written'}</dd></div>` : ''}</dl>${add ? `<div class="row wrap"><button type="button" class="btn btn-line" data-a="fix">Correct dates or cost</button>${s.left ? '<button type="button" class="btn btn-line" data-a="out">Take out</button>' : ''}</div>` : ''}</article>`).join('')}`);
   box.onclick = async e => {
     const a = e.target.closest('[data-a]')?.dataset.a, s = i.stock.find(x => x.id === e.target.closest('.stock')?.dataset.id);
     if (a === 'add') stockForm(i, done);
@@ -109,24 +110,71 @@ function stockSheet(d, i, owner, done) {
 }
 const cur = () => esc(config.currency);
 const stockFields = (s = {}) => `<div class="pair"><label>Date it was made<input name="made" type="date" max="${todayLocal()}" value="${s.made || ''}"></label><label>Expiry date<input name="expires" type="date" value="${s.expires || ''}"></label></div><p class="quiet">Leave a date empty if the sticker has none, for example on a wig.</p>`;
-const costField = (v = '') => `<label>You bought one for (${cur()})<input name="cost" type="number" inputmode="numeric" min="0" step="1" value="${v || ''}" placeholder="Only you see this"></label>`;
+const costField = (v = '') => `<label>You bought one for (${cur()})<input name="cost" type="number" inputmode="numeric" min="0" step="1" value="${v || ''}" placeholder="Hidden from clients"></label>`;
 const qtyField = '<label>How many pieces<input name="qty" type="number" inputmode="numeric" min="1" step="1" required></label>';
 const FB = '<div class="feedback" aria-live="polite"></div>';
 const stockBody = f => ({ qty: f.qty && Number(f.qty.value), cost: f.cost.value === '' ? 0 : Number(f.cost.value), made: f.made.value, expires: f.expires.value });
 
 function itemForm(d, i, done) {
-  const groups = [...new Set([...d.items.map(x => x.group), 'Wigs', 'Braids and extensions', 'Body oil', 'Hair oil', 'Waxing gel', 'Shampoo', 'Nail care', 'Make-up'])];
-  const f = openSheet(i ? 'Change the item' : 'Add a new item', `<form class="form"><label>Name on the sticker<input name="name" required minlength="2" maxlength="80" autocomplete="off" value="${esc(i?.name || '')}" placeholder="Waxing gel"></label>
-    <div class="pair"><label>Group<input name="group" required maxlength="40" list="shGroups" autocomplete="off" value="${esc(i?.group || '')}"><datalist id="shGroups">${groups.map(g => `<option value="${esc(g)}">`).join('')}</datalist></label><label>Size or type, if any<input name="size" maxlength="30" autocomplete="off" value="${esc(i?.size || '')}" placeholder="M, 250 ml"></label></div>
+  const groups = [...new Set([...d.items.map(x => x.group), ...Object.keys(SHOP_LIST)])];
+  const f = openSheet(i ? 'Change the item' : 'Add a new item', `<form class="form"><div class="pick-item"><label>Name on the sticker<input name="name" required minlength="2" maxlength="80" autocomplete="off" value="${esc(i?.name || '')}" ${i ? '' : 'role="combobox" aria-expanded="false" aria-controls="shPick" aria-autocomplete="list" placeholder="Type a name, or tap to choose from the list"'}></label>${i ? '' : '<div id="shPick" class="pick-list hidden" role="listbox" aria-label="Items"></div>'}</div>
+    <div class="pair"><label>Group<input name="group" required maxlength="40" list="shGroups" autocomplete="off" value="${esc(i?.group || '')}"><datalist id="shGroups">${groups.map(g => `<option value="${esc(g)}">`).join('')}</datalist></label><label>Size or type, if any<input name="size" maxlength="30" autocomplete="off" value="${esc(i?.size || '')}" placeholder="M, 250 ml"></label></div><div class="chips hidden" id="shSizes" aria-label="Sizes"></div>
     <div class="pair"><label>Selling price (${cur()})<input name="price" type="number" inputmode="numeric" min="1" step="1" required value="${i?.price || ''}"></label>${i ? '' : costField()}</div>
     ${i ? '' : qtyField + stockFields()}
     <div class="pair"><label>Sticker number, if any<input name="code" maxlength="40" autocomplete="off" value="${esc(i?.code || '')}"></label><label>Warn me when this many are left<input name="low" type="number" inputmode="numeric" min="0" step="1" required value="${i?.low ?? 2}"></label></div>
-    ${i ? '' : `<p class="quiet">Recorded today, ${shopDay(todayLocal())}.</p>`}${FB}<button type="submit" class="btn btn-main big">Save</button></form>`).querySelector('form');
+    ${i ? '' : `<p class="quiet">Recorded today, ${shopDay(todayLocal())}.</p>`}${FB}<button type="submit" class="btn btn-main big">Save</button>${i ? '' : '<button type="submit" class="btn btn-soft big" data-more>Save and add another</button>'}</form>`).querySelector('form');
+  let again = false;
+  f.addEventListener('click', e => { if (e.target.closest('[type=submit]')) again = e.target.matches('[data-more]'); });
+  if (!i) pickItem(f, d, done);
   onSave(f, async key => {
     const body = { key, name: f.name.value, group: f.group.value, size: f.size.value, price: Number(f.price.value), code: f.code.value, low: Number(f.low.value), ...(i ? {} : stockBody(f)) };
     await send('/api/admin/shop/items' + (i ? '/' + encodeURIComponent(i.id) : ''), body, i ? 'PATCH' : 'POST');
-    closeSheet(); toast(i ? 'Saved' : 'Item recorded'); done();
+    closeSheet(); toast(i ? 'Saved' : `${body.name} recorded`); done();
+    if (again) itemForm(await api('/api/desk/shop'), null, done);
   });
+}
+// The ready list under the name: tap to fill the form, or keep typing a name of your own
+function pickItem(f, d, done) {
+  const box = $('#shPick'), inp = f.name.tagName ? f.name : f.elements.namedItem('name'), sizes = $('#shSizes');
+  let at = -1, quiet = false;
+  const open = on => { box.classList.toggle('hidden', !on); inp.setAttribute('aria-expanded', on); at = -1; };
+  const draw = () => {
+    const words = inp.value.trim().toLowerCase().split(/\s+/).filter(Boolean), hit = t => words.every(w => t.toLowerCase().includes(w));
+    const own = d.items.filter(i => hit(`${i.full} ${i.group}`)).slice(0, words.length ? 6 : 0), all = SHOP_ITEMS.map((x, n) => ({ ...x, n })), named = all.filter(x => hit(x.name)), list = named.length ? named : all.filter(x => hit(`${x.name} ${x.group}`)); // the name first, then the group
+    const opt = (attr, a, b) => `<button type="button" role="option" tabindex="-1" ${attr}><strong>${esc(a)}</strong><small>${esc(b)}</small></button>`;
+    box.innerHTML = (own.length ? `<p>Already in your shop</p>${own.map(i => opt(`data-own="${esc(i.id)}"`, i.full, `${pcs(i.left)} left. Tap to add stock`)).join('')}` : '')
+      + [...new Set(list.map(x => x.group))].map(g => `<p>${esc(g)}</p>${list.filter(x => x.group === g).map(x => opt(`data-n="${x.n}"`, x.name, x.sizes.join(', '))).join('')}`).join('');
+    open(!!(own.length || list.length));
+  };
+  const take = b => {
+    if (b.dataset.own) return stockForm(d.items.find(i => i.id === b.dataset.own), done);
+    const x = SHOP_ITEMS[b.dataset.n];
+    inp.value = x.name; f.group.value = x.group; f.size.value = x.sizes.length === 1 ? x.sizes[0] : '';
+    sizes.innerHTML = x.sizes.length > 1 ? x.sizes.map(s => `<button type="button" data-size="${esc(s)}" aria-pressed="false">${esc(s)}</button>`).join('') : '';
+    sizes.classList.toggle('hidden', x.sizes.length < 2);
+    quiet = true; open(false); f.price.focus(); quiet = false;
+  };
+  inp.addEventListener('focus', () => { if (!quiet) draw(); });
+  inp.addEventListener('click', () => { if (box.classList.contains('hidden')) draw(); });
+  inp.addEventListener('input', draw);
+  inp.addEventListener('keydown', e => {
+    const all = [...box.querySelectorAll('button')], shut = box.classList.contains('hidden');
+    if (e.key === 'Escape' && !shut) { e.stopPropagation(); open(false); }
+    if (e.key === 'Tab') open(false);
+    if (['ArrowDown', 'ArrowUp'].includes(e.key) && all.length) {
+      e.preventDefault();
+      if (shut) return draw();
+      at = (at + (e.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length;
+      all.forEach((b, n) => b.setAttribute('aria-selected', n === at)); all[at].scrollIntoView({ block: 'nearest' });
+    }
+    if (e.key === 'Enter' && !shut && at >= 0) { e.preventDefault(); take(all[at]); }
+  });
+  // mousedown would take the focus away and close the list before the tap counts
+  box.addEventListener('mousedown', e => e.preventDefault());
+  box.addEventListener('click', e => { const b = e.target.closest('button'); if (b) take(b); });
+  f.addEventListener('focusin', e => { if (e.target !== inp && !box.contains(e.target)) open(false); });
+  f.addEventListener('click', e => { if (!e.target.closest('.pick-item')) open(false); });
+  sizes.addEventListener('click', e => { const s = e.target.closest('[data-size]'); if (!s) return; f.size.value = s.dataset.size; sizes.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b === s)); });
 }
 function stockForm(i, done) {
   const f = openSheet(`Add stock: ${i.full}`, `<form class="form"><div class="pair">${qtyField}${costField(i.stock[0]?.cost)}</div>${stockFields()}<p class="quiet">Recorded today, ${shopDay(todayLocal())}.</p>${FB}<button type="submit" class="btn btn-main big">Save</button></form>`).querySelector('form');
@@ -173,7 +221,7 @@ async function shopRecord(box) {
     const url = type => `/api/admin/shop/file?kind=${r.kind}&at=${r.from}&type=${type}`;
     const rows = r.lines.map((l, n) => {
       const many = r.kind !== 'day', d = many && r.lines[n + 1]?.day !== l.day && r.days.find(x => x.name === l.day);
-      return `${many && r.lines[n - 1]?.day !== l.day ? `<tr class="t-day"><th colspan="8">${esc(niceDay(l.day))}</th></tr>` : ''}<tr><td>${l.no}</td><td>${l.time}</td><td><strong>${esc(l.item)}</strong>${l.buyer ? `<small>${esc(l.buyer)}</small>` : ''}</td><td class="n">${l.qty}</td><td class="n">${money(l.price)}</td><td class="n"><strong>${money(l.amount)}</strong></td><td>${esc(l.way)}${l.code ? `<small>${esc(l.code)}</small>` : ''}</td><td data-id="${esc(l.sale)}"><button type="button" class="btn btn-line sm" data-a="receipt">${esc(l.receipt)}</button>${r.closed ? '' : ' <button type="button" class="btn btn-line sm" data-a="cancel">Cancel</button>'}</td></tr>${d ? `<tr class="t-sum"><td></td><td colspan="2">Total ${esc(d.weekday)}</td><td class="n">${d.qty}</td><td></td><td class="n">${money(d.amount)}</td><td></td><td></td></tr>` : ''}`;
+      return `${many && r.lines[n - 1]?.day !== l.day ? `<tr class="t-day"><th colspan="8">${esc(niceDay(l.day))}</th></tr>` : ''}<tr><td>${l.no}</td><td>${l.time}</td><td><strong>${esc(l.item)}</strong>${l.buyer ? `<small>${esc(l.buyer)}</small>` : ''}</td><td class="n">${l.qty}</td><td class="n">${money(l.price)}</td><td class="n"><strong>${money(l.amount)}</strong></td><td>${esc(l.way)}${l.code ? `<small>${esc(l.code)}</small>` : ''}</td><td data-id="${esc(l.sale)}"><button type="button" class="btn btn-line sm" data-a="receipt">${esc(l.receipt)}</button>${r.closed || user.role !== 'admin' ? '' : ' <button type="button" class="btn btn-line sm" data-a="cancel">Cancel</button>'}</td></tr>${d ? `<tr class="t-sum"><td></td><td colspan="2">Total ${esc(d.weekday)}</td><td class="n">${d.qty}</td><td></td><td class="n">${money(d.amount)}</td><td></td><td></td></tr>` : ''}`;
     }).join('');
     box.innerHTML = `<div class="period"><div class="chips">${[['day', 'Day'], ['week', 'Week'], ['month', 'Month']].map(([k, n]) => `<button type="button" data-kind="${k}" aria-pressed="${k === shopAt.kind}">${n}</button>`).join('')}</div>
         <div class="period-at"><button type="button" class="round" data-step="-1" aria-label="Before">${ic('back')}</button><input type="${monthly ? 'month' : 'date'}" id="shAt" aria-label="Choose" value="${monthly ? r.from.slice(0, 7) : shopAt.at}" max="${monthly ? today.slice(0, 7) : today}"><button type="button" class="round next" data-step="1" aria-label="Next" ${step(1) > today ? 'disabled' : ''}>${ic('back')}</button></div>

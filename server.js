@@ -152,15 +152,18 @@ function getCookie(req, name) {
   return '';
 }
 // Always read the account from the database, so a removed admin or a changed password takes effect immediately
+const perms = require('./permissions');
+const { allowed, blocked } = perms;
+const PERMS = "(SELECT value FROM salon_settings WHERE key='permissions') AS perms";
 async function currentUser(req) {
   const t = verifyToken(getCookie(req, 'pinnacle_session'));
   if (!t || !t.id) return null;
-  const r = await pool.query('SELECT id,email,phone,full_name,role,avatar_url,password_changed_at,staff_categories,staff_services FROM users WHERE id=$1', [t.id]);
+  const r = await pool.query(`SELECT id,email,phone,full_name,role,avatar_url,password_changed_at,staff_categories,staff_services,${PERMS} FROM users WHERE id=$1`, [t.id]);
   if (!r.rowCount) return null;
   const u = r.rows[0];
   const issued = t.iat || t.exp - 8 * 60 * 60 * 1000;
   if (u.password_changed_at && issued < new Date(u.password_changed_at).getTime()) return null;
-  return { id: u.id, email: u.email, phone: u.phone, role: u.role, fullName: u.full_name, avatarUrl: u.avatar_url, serves: serves(u) };
+  return { id: u.id, email: u.email, phone: u.phone, role: u.role, fullName: u.full_name, avatarUrl: u.avatar_url, serves: serves(u), can: perms.listFor(perms.parse(u.perms), u), no: perms.offFor(perms.parse(u.perms), u) };
 }
 function requireAuth(req, res, next) {
   currentUser(req).then(user => {
@@ -169,6 +172,11 @@ function requireAuth(req, res, next) {
     next();
   }).catch(next);
 }
+// Opens a route for the owner, and for others who have one of these permissions
+const need = (...keys) => (req, res, next) => requireAuth(req, res, () => allowed(req.user, ...keys) ? next() : res.status(403).json(perms.NO));
+// Closes a route only for people whose switch is off
+const unless = key => (req, res, next) => requireAuth(req, res, () => blocked(req.user, key) ? res.status(403).json(perms.NO) : next());
+const hidePhone = v => { const s = String(v || ''); return s ? s.slice(0, 4) + '***' + s.slice(-2) : ''; };
 function optionalAuth(req, res, next) {
   currentUser(req).then(user => { if (user) req.user = user; next(); }).catch(next);
 }
@@ -288,9 +296,9 @@ function pushHostOk(url) {
     return u.protocol === 'https:' && !u.port && (h === 'fcm.googleapis.com' || h === 'android.googleapis.com' || /\.(push\.services\.mozilla\.com|notify\.windows\.com|push\.apple\.com)$/.test(h));
   } catch { return false; }
 }
-async function deskIds(except) {
-  const r = await pool.query("SELECT id FROM users WHERE role IN ('admin','reception')");
-  return r.rows.map(x => x.id).filter(id => id !== except);
+async function deskIds(except, key = 'queue') {
+  const r = await pool.query(`SELECT id, role, ${PERMS} FROM users WHERE role IN ('admin','reception')`);
+  return r.rows.filter(u => allowed({ role: u.role, can: perms.listFor(perms.parse(u.perms), u) }, key)).map(x => x.id).filter(id => id !== except);
 }
 // Never waits and never breaks the action that caused it
 function push(ids, note) {
@@ -315,14 +323,15 @@ function push(ids, note) {
 }
 // Everything that waits for one person: messages, and by role the new bookings or payments
 async function countsFor(id) {
-  const u = (await pool.query('SELECT id, role, staff_categories, staff_services FROM users WHERE id=$1', [id])).rows[0];
+  const u = (await pool.query('SELECT id, role, staff_categories, staff_services, ' + PERMS + ' FROM users WHERE id=$1', [id])).rows[0];
   if (!u) return { total: 0 };
+  u.can = perms.listFor(perms.parse(u.perms), u);
   const one = async (sql, v = []) => (await pool.query(sql, v)).rows[0].n;
-  const c = { role: u.role, serves: serves(u), count: await one('SELECT COUNT(*)::int AS n FROM messages WHERE to_user_id=$1 AND read=FALSE', [id]), orders: 0, pending: 0, topay: 0 };
-  if (serves(u)) c.orders = await one(`SELECT COUNT(*)::int AS n FROM bookings b LEFT JOIN services s ON s.id=b.service_id WHERE ${NEW_ORDER}`, [id, salonNow().today, listOf(u.staff_categories), listOf(u.staff_services)]);
+  const c = { role: u.role, serves: serves(u), can: u.can, no: perms.offFor(perms.parse(u.perms), u), count: await one('SELECT COUNT(*)::int AS n FROM messages WHERE to_user_id=$1 AND read=FALSE', [id]), orders: 0, pending: 0, topay: 0 };
+  if (serves(u)) c.orders = await one(`SELECT COUNT(*)::int AS n FROM bookings b LEFT JOIN services s ON s.id=b.service_id WHERE ${NEW_ORDER}${allowed(u, 'take') ? '' : ' AND b.worker_id=$1'}${allowed(u, 'coming') ? '' : " AND (b.appointment_date <= $2::date OR b.queue_state='waiting')"}`, [id, salonNow().today, listOf(u.staff_categories), listOf(u.staff_services)]);
   if (isDesk(u)) {
-    c.pending = await one("SELECT COUNT(*)::int AS n FROM bookings WHERE status='Requested'");
-    c.topay = await books.waitingCount();
+    if (allowed(u, 'confirm')) c.pending = await one("SELECT COUNT(*)::int AS n FROM bookings WHERE status='Requested'");
+    if (allowed(u, 'pay')) c.topay = await books.waitingCount();
   }
   c.total = c.count + c.orders + c.pending + c.topay;
   return c;
@@ -340,7 +349,9 @@ async function announce(b, { title = 'New booking', fresh = true, except = null 
   if (b.worker_id) return push([b.worker_id].filter(x => x !== except), { ...note, title: b.worker_asked ? `${b.customer_name} asked for you` : 'New work for you' });
   const svc = (await pool.query('SELECT id, category FROM services WHERE id=$1', [b.service_id])).rows[0];
   if (!svc) return;
-  const all = await workersFor(pool, svc), here = all.filter(w => w.onDuty);
+  // Workers who may not take clients themselves are told only when the desk gives them one
+  const may = new Set((await pool.query(`SELECT id, role, ${PERMS} FROM users WHERE ${SERVES}`)).rows.filter(u => allowed({ role: u.role, can: perms.listFor(perms.parse(u.perms), u) }, 'take')).map(u => u.id));
+  const all = (await workersFor(pool, svc)).filter(w => may.has(w.id)), here = all.filter(w => w.onDuty);
   // For work today only those at work are called. If nobody is, everybody hears it.
   const today = String(b.appointment_date).slice(0, 10) <= salonNow().today;
   push((today && here.length ? here : all).map(w => w.id).filter(x => x !== except), { ...note, title });
@@ -861,12 +872,13 @@ function qrOf(text) {
   for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (qr.isDark(y, x)) path += `M${x} ${y}h1v1h-1z`;
   return { size: n, path };
 }
-const books = require('./money')(app, { receiptSeal, qrOf, pool, requireAuth, requireDesk, requireAdmin, asyncRoute, cleanText, validDate, validTime, salonNow, makeId, push, deskIds, tellClient, waNumber, salon, csvCell, payLimiter });
+const books = require('./money')(app, { need, unless, allowed, blocked, hidePhone, receiptSeal, qrOf, pool, requireAuth, requireDesk, requireAdmin, asyncRoute, cleanText, validDate, validTime, salonNow, makeId, push, deskIds, tellClient, waNumber, salon, csvCell, payLimiter });
 const shop = require('./shop')(app, books.tools);
+perms.routes(app, { pool, requireAdmin, asyncRoute, cleanText });
 
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '6.2' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '6.3' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
@@ -923,7 +935,7 @@ app.get('/api/me', optionalAuth, (req, res) => {
   const u = req.user;
   if (!u) return res.json({ authenticated: false });
   setAuthCookie(res, u); // every visit renews the sign-in
-  res.json({ authenticated: true, id: u.id, email: u.email, phone: u.phone, role: u.role, fullName: u.fullName || '', avatarUrl: u.avatarUrl || '', serves: u.serves });
+  res.json({ authenticated: true, id: u.id, email: u.email, phone: u.phone, role: u.role, fullName: u.fullName || '', avatarUrl: u.avatarUrl || '', serves: u.serves, can: u.can, no: u.no });
 });
 
 app.post('/api/auth/signup', signupLimiter, asyncRoute(async (req, res) => {
@@ -1083,14 +1095,14 @@ app.patch('/api/profile', requireAuth, asyncRoute(async (req, res) => {
   res.json(updated.rows[0]);
 }));
 
-app.post('/api/bookings', requireAuth, bookingLimiter, asyncRoute(async (req, res) => {
+app.post('/api/bookings', unless('book'), bookingLimiter, asyncRoute(async (req, res) => {
   const name = cleanText(req.body.name, 100);
   const phone = cleanText(req.body.phone, 30).replace(/[\s()-]/g, '');
   const serviceId = cleanText(req.body.service, 80);
   const date = cleanText(req.body.date, 10);
   const time = cleanText(req.body.time, 5);
   const notes = cleanText(req.body.notes, 500);
-  const workerId = cleanText(req.body.worker, 30) || null;
+  const workerId = blocked(req.user, 'pick') ? null : cleanText(req.body.worker, 30) || null;
   const userId = req.user.role !== 'admin' ? req.user.id : null;
   if (name.length < 2) return res.status(400).json({ error: 'Enter your full name.' });
   if (!/^\+?[0-9]{9,15}$/.test(phone)) return res.status(400).json({ error: 'Enter a valid phone number.' });
@@ -1126,7 +1138,7 @@ app.post('/api/bookings', requireAuth, bookingLimiter, asyncRoute(async (req, re
     const id = 'PB-' + crypto.randomBytes(5).toString('hex').toUpperCase();
     const inserted = await client.query(`INSERT INTO bookings(id,user_id,customer_name,phone,service_id,service_name,price,duration,appointment_date,appointment_time,notes,full_price,offer_id,outside_hours,worker_id,worker_asked) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id,customer_name,phone,service_name,price,full_price,outside_hours,duration,appointment_date,appointment_time,notes,status,created_at`, [id, userId, name, phone, svc.id, svc.name, price, svc.duration, date, time, notes, offer ? svc.price : null, offer ? offer.id : null, outside, workerId, !!workerId]);
     await client.query('COMMIT');
-    push(await deskIds(req.user.id), { title: 'New booking', body: `${name}: ${svc.name}, ${whenText(date, time)}${worker ? `, with ${worker.name}` : ''}`, tab: 'bookings' });
+    push(await deskIds(req.user.id, 'confirm'), { title: 'New booking', body: `${name}: ${svc.name}, ${whenText(date, time)}${worker ? `, with ${worker.name}` : ''}`, tab: 'bookings' });
     const whatsapp = hours.whatsapp || salon.whatsapp;
     res.status(201).json({
       message: 'Appointment request received. The salon will confirm with you.',
@@ -1174,7 +1186,7 @@ app.get('/api/availability/days', requireAuth, asyncRoute(async (req, res) => {
   const [hours, booked, workers] = await Promise.all([
     hoursSettings(pool),
     pool.query("SELECT worker_id, appointment_date AS date, appointment_time::text AS time, duration FROM bookings WHERE appointment_date BETWEEN $1::date AND $1::date + 29 AND status IN ('Requested','Confirmed') AND id <> $2", [now.today, moving]),
-    moving ? [] : workersFor(pool, svc)
+    moving || blocked(req.user, 'pick') ? [] : workersFor(pool, svc)
   ]);
   const days = Array.from({ length: 30 }, (_, i) => {
     const d = new Date(now.today + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + i);
@@ -1354,11 +1366,11 @@ app.get('/api/messages', requireAuth, asyncRoute(async (req, res) => {
 
 app.get('/api/messages/unread-count', requireAuth, asyncRoute(async (req, res) => {
   touchPresence(req.user.id);
-  const news = req.user.role === 'admin' ? 0 : (await pool.query(`SELECT COUNT(*)::int AS n FROM posts p WHERE ${POST_LIVE} AND NOT EXISTS (SELECT 1 FROM post_views v WHERE v.post_id=p.id AND v.user_id=$2)`, [salonNow().today, req.user.id])).rows[0].n;
+  const news = req.user.role === 'admin' || blocked(req.user, 'news') ? 0 : (await pool.query(`SELECT COUNT(*)::int AS n FROM posts p WHERE ${POST_LIVE} AND NOT EXISTS (SELECT 1 FROM post_views v WHERE v.post_id=p.id AND v.user_id=$2)`, [salonNow().today, req.user.id])).rows[0].n;
   res.json({ ...await countsFor(req.user.id), news });
 }));
 
-app.post('/api/messages', requireAuth, asyncRoute(async (req, res) => {
+app.post('/api/messages', unless('write'), asyncRoute(async (req, res) => {
   touchPresence(req.user.id);
   const body = cleanText(req.body.body, 2000);
   const bookingId = cleanText(req.body.bookingId || '', 30) || null;
@@ -1393,7 +1405,7 @@ app.get('/api/admin/me', requireAdmin, asyncRoute(async (req, res) => {
   res.json(r.rows[0] || { authenticated: true, role: 'admin' });
 }));
 
-app.get('/api/admin/bookings', requireDesk, asyncRoute(async (req, res) => {
+app.get('/api/admin/bookings', need('bookings'), asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT b.*, u.email AS client_email, w.full_name AS worker_name,
       (SELECT COUNT(*)::int FROM bookings m WHERE m.user_id=b.user_id AND m.status='Missed' AND m.id<>b.id) AS missed_before,
       ${books.PAID} AS paid, COALESCE(b.finished_at >= $1::timestamptz, FALSE) AS counted
@@ -1406,6 +1418,7 @@ app.get('/api/admin/bookings', requireDesk, asyncRoute(async (req, res) => {
       : b.status === 'Completed' ? `Hello ${b.customer_name}, thank you for visiting us!`
       : b.status === 'Missed' ? `Hello ${b.customer_name}, we missed you for ${when}. Would you like another time?`
       : `Hello ${b.customer_name}, we received your booking request for ${when}.`;
+    if (!allowed(req.user, 'phones')) return { ...b, phone: '', client_email: '', client_whatsapp: '' };
     return { ...b, client_whatsapp: b.phone ? `https://wa.me/${waNumber(b.phone)}?text=${encodeURIComponent(text)}` : '' };
   }));
 }));
@@ -1420,7 +1433,7 @@ async function tellStatus(b) {
   if (b.status === 'Missed') return tellClient(b, 'We missed you', `We missed you for ${what}. Book another time whenever you are ready.`, 'book');
   return false;
 }
-app.patch('/api/admin/bookings/:id', requireDesk, asyncRoute(async (req, res) => {
+app.patch('/api/admin/bookings/:id', need('confirm'), asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30);
   const status = cleanText(req.body.status, 20);
   if (!['Requested', 'Confirmed', 'Completed', 'Cancelled', 'Missed'].includes(status)) return res.status(400).json({ error: 'Invalid status.' });
@@ -1451,7 +1464,7 @@ app.patch('/api/admin/bookings/:id', requireDesk, asyncRoute(async (req, res) =>
 }));
 
 // Give the booking to a worker, or take it back with an empty value
-app.patch('/api/admin/bookings/:id/worker', requireDesk, asyncRoute(async (req, res) => {
+app.patch('/api/admin/bookings/:id/worker', need('assign'), asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30), worker = cleanText(req.body.worker, 30) || null;
   if (worker) {
     const w = await pool.query(`SELECT 1 FROM users WHERE id=$1 AND ${SERVES}`, [worker]);
@@ -1505,13 +1518,13 @@ async function moveBooking(req, res, byDesk) {
   const was = whenText(old.appointment_date, old.appointment_time), is = whenText(date, time);
   let told = false;
   if (byDesk) told = await tellClient(b, 'New time for your booking', `Your booking for ${b.service_name} was moved from ${was} to ${is}. If this does not suit you, change it under Bookings or message us.`);
-  else push(await deskIds(), { title: 'Client changed the time', body: `${b.customer_name}: ${b.service_name}, from ${was} to ${is}. Please confirm.`, tab: 'bookings' });
+  else push(await deskIds(null, 'confirm'), { title: 'Client changed the time', body: `${b.customer_name}: ${b.service_name}, from ${was} to ${is}. Please confirm.`, tab: 'bookings' });
   if (byDesk && old.status === 'Requested') await announce(b, { except: req.user.id });
   else if (b.worker_id !== req.user.id) push([b.worker_id], { title: 'Time changed', body: `${b.customer_name}: ${b.service_name}, now ${is}`, tab: 'work' });
   res.json({ ...b, clientNotified: told });
 }
-app.patch('/api/admin/bookings/:id/move', requireDesk, asyncRoute((req, res) => moveBooking(req, res, true)));
-app.patch('/api/my/bookings/:id/move', requireAuth, bookingLimiter, asyncRoute((req, res) => moveBooking(req, res, false)));
+app.patch('/api/admin/bookings/:id/move', need('reschedule'), asyncRoute((req, res) => moveBooking(req, res, true)));
+app.patch('/api/my/bookings/:id/move', unless('move'), bookingLimiter, asyncRoute((req, res) => moveBooking(req, res, false)));
 
 app.delete('/api/admin/bookings/:id', requireAdmin, asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30);
@@ -1521,12 +1534,12 @@ app.delete('/api/admin/bookings/:id', requireAdmin, asyncRoute(async (req, res) 
   res.json({ ok: true });
 }));
 
-app.get('/api/admin/services', requireAdmin, asyncRoute(async (req, res) => {
+app.get('/api/admin/services', need('services', 'offers'), asyncRoute(async (req, res) => {
   const r = await pool.query('SELECT * FROM services ORDER BY category, name');
   res.json(r.rows);
 }));
 
-app.post('/api/admin/services', requireAdmin, asyncRoute(async (req, res) => {
+app.post('/api/admin/services', need('services'), asyncRoute(async (req, res) => {
   const id = cleanText(req.body.id || '', 50).toLowerCase().replace(/[^a-z0-9-]/g, '-') || crypto.randomBytes(5).toString('hex');
   const category = cleanText(req.body.category, 60) || 'Other';
   const name = cleanText(req.body.name, 100);
@@ -1541,7 +1554,7 @@ app.post('/api/admin/services', requireAdmin, asyncRoute(async (req, res) => {
   res.status(201).json(r.rows[0]);
 }));
 
-app.patch('/api/admin/services/:id', requireAdmin, asyncRoute(async (req, res) => {
+app.patch('/api/admin/services/:id', need('services'), asyncRoute(async (req, res) => {
   const { category, name, description, price, duration, icon, active } = req.body;
   if (name !== undefined && cleanText(name, 100).length < 2) return res.status(400).json({ error: 'Service name too short.' });
   if (price !== undefined && (!Number.isInteger(Number(price)) || Number(price) < 0)) return res.status(400).json({ error: 'Invalid price.' });
@@ -1617,7 +1630,7 @@ app.delete('/api/admin/brand/logo', requireAdmin, asyncRoute(async (req, res) =>
   res.json({ ok: true });
 }));
 
-app.get('/api/admin/clients', requireAdmin, asyncRoute(async (req, res) => {
+app.get('/api/admin/clients', need('clients'), asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT u.id,u.email,u.full_name,u.phone,u.avatar_url,u.created_at,
       COUNT(b.id) FILTER (WHERE b.status='Completed')::int AS visits,
       COUNT(b.id) FILTER (WHERE b.status='Missed')::int AS missed,
@@ -1625,11 +1638,12 @@ app.get('/api/admin/clients', requireAdmin, asyncRoute(async (req, res) => {
       MAX(b.appointment_date) FILTER (WHERE b.status='Completed') AS last_visit
     FROM users u LEFT JOIN bookings b ON b.user_id=u.id
     WHERE u.role='client' GROUP BY u.id ORDER BY u.created_at DESC LIMIT 1000`);
+  if (!allowed(req.user, 'phones')) return res.json(r.rows.map(c => ({ ...c, phone: hidePhone(c.phone), email: '', whatsapp: '' })));
   res.json(r.rows.map(c => ({ ...c, whatsapp: c.phone ? 'https://wa.me/' + waNumber(c.phone) : '' })));
 }));
 
 // —— Client cancel own booking ——
-app.patch('/api/my/bookings/:id/cancel', requireAuth, asyncRoute(async (req, res) => {
+app.patch('/api/my/bookings/:id/cancel', unless('cancel'), asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30);
   const r = await pool.query(
     `UPDATE bookings SET status='Cancelled', updated_at=NOW()
@@ -1638,7 +1652,7 @@ app.patch('/api/my/bookings/:id/cancel', requireAuth, asyncRoute(async (req, res
   );
   if (!r.rowCount) return res.status(404).json({ error: 'Booking not found or cannot be cancelled.' });
   const b = r.rows[0];
-  push([...await deskIds(req.user.id), b.worker_id], { title: 'Booking cancelled', body: `${b.customer_name}: ${b.service_name}, ${whenText(b.appointment_date, b.appointment_time)}`, tab: 'bookings' });
+  push([...await deskIds(req.user.id, 'bookings'), b.worker_id], { title: 'Booking cancelled', body: `${b.customer_name}: ${b.service_name}, ${whenText(b.appointment_date, b.appointment_time)}`, tab: 'bookings' });
   res.json(b);
 }));
 
@@ -1679,7 +1693,13 @@ app.get('/api/admin/bookings/export', requireAdmin, asyncRoute(async (req, res) 
 }));
 
 // —— Gallery public + admin ——
-app.get('/api/gallery', asyncRoute(async (req, res) => {
+// Without an account the switches of the clients count
+const openTo = key => (req, res, next) => currentUser(req).then(async u => {
+  req.user = u || undefined;
+  const who = u || { role: 'client', can: perms.listFor(perms.parse((await pool.query(`SELECT ${PERMS}`)).rows[0].perms), { role: 'client', id: '' }) };
+  return blocked(who, key) ? res.status(403).json(perms.NO) : next();
+}).catch(next);
+app.get('/api/gallery', openTo('gallery'), asyncRoute(async (req, res) => {
   const r = await pool.query(`
     SELECT g.id, g.title, g.caption, g.image_url, COALESCE(g.media_type,'image') AS media_type, g.created_at,
            (SELECT COUNT(*)::int FROM gallery_likes l WHERE l.gallery_id = g.id) AS likes,
@@ -1691,7 +1711,7 @@ app.get('/api/gallery', asyncRoute(async (req, res) => {
   res.json(r.rows);
 }));
 
-app.get('/api/gallery/:id/comments', asyncRoute(async (req, res) => {
+app.get('/api/gallery/:id/comments', openTo('gallery'), asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30);
   const r = await pool.query(
     `SELECT id, author_name, body, created_at FROM gallery_comments WHERE gallery_id=$1 ORDER BY created_at DESC LIMIT 50`,
@@ -1700,7 +1720,7 @@ app.get('/api/gallery/:id/comments', asyncRoute(async (req, res) => {
   res.json(r.rows);
 }));
 
-app.post('/api/gallery/:id/like', asyncRoute(async (req, res) => {
+app.post('/api/gallery/:id/like', openTo('comment'), asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30);
   const key = cleanText(req.body.visitorKey || req.ip || 'anon', 80) || 'anon';
   const exists = await pool.query('SELECT 1 FROM gallery WHERE id=$1 AND active=TRUE', [id]);
@@ -1713,7 +1733,7 @@ app.post('/api/gallery/:id/like', asyncRoute(async (req, res) => {
   res.json({ likes: c.rows[0].n });
 }));
 
-app.post('/api/gallery/:id/comments', optionalAuth, asyncRoute(async (req, res) => {
+app.post('/api/gallery/:id/comments', openTo('comment'), asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30);
   const body = cleanText(req.body.body, 500);
   // Prefer signed-in account name so clients never show as Guest
@@ -1740,7 +1760,7 @@ app.post('/api/gallery/:id/comments', optionalAuth, asyncRoute(async (req, res) 
   res.status(201).json(r.rows[0]);
 }));
 
-app.get('/api/admin/gallery', requireAdmin, asyncRoute(async (req, res) => {
+app.get('/api/admin/gallery', need('pictures'), asyncRoute(async (req, res) => {
   // Never select media_data here — it is huge and only needed when streaming /api/media/:id
   const r = await pool.query(`
     SELECT g.id, g.title, g.caption, g.image_url, COALESCE(g.media_type,'image') AS media_type,
@@ -1780,7 +1800,7 @@ app.get('/api/avatar/:userId', asyncRoute(async (req, res) => {
   res.send(r.rows[0].avatar_data);
 }));
 
-app.post('/api/admin/gallery/upload', requireAdmin, uploadMiddleware, asyncRoute(async (req, res) => {
+app.post('/api/admin/gallery/upload', need('pictures'), uploadMiddleware, asyncRoute(async (req, res) => {
   if (!req.file || !req.file.buffer) return res.status(400).json({ error: 'Choose a photo or video.' });
   if (req.file.size > 25 * 1024 * 1024) return res.status(400).json({ error: 'File too large (max 25MB).' });
   const title = cleanText(req.body.title || '', 100);
@@ -1803,7 +1823,7 @@ app.post('/api/admin/gallery/upload', requireAdmin, uploadMiddleware, asyncRoute
   res.status(201).json(r.rows[0]);
 }));
 
-app.delete('/api/admin/gallery/:id', requireAdmin, asyncRoute(async (req, res) => {
+app.delete('/api/admin/gallery/:id', need('pictures'), asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30);
   const r = await pool.query(`DELETE FROM gallery WHERE id=$1 RETURNING id`, [id]);
   if (!r.rowCount) return res.status(404).json({ error: 'Not found.' });
@@ -1827,7 +1847,7 @@ app.post('/api/profile/avatar', requireAuth, uploadMiddleware, asyncRoute(async 
 const POST_COLS = `p.id, p.kind, p.title, p.body, p.service_id, p.offer_price, p.starts_on, p.ends_on, p.created_at,
   s.name AS service_name, s.price AS service_price, s.active AS service_active,
   CASE WHEN p.image_data IS NULL THEN '' ELSE '/api/posts/' || p.id || '/image?v=' || FLOOR(EXTRACT(EPOCH FROM p.updated_at))::bigint END AS image_url`;
-app.get('/api/posts', requireAuth, asyncRoute(async (req, res) => {
+app.get('/api/posts', unless('news'), asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT ${POST_COLS}, EXISTS (SELECT 1 FROM post_views v WHERE v.post_id=p.id AND v.user_id=$2) AS seen
     FROM posts p LEFT JOIN services s ON s.id=p.service_id WHERE ${POST_LIVE} ORDER BY p.starts_on DESC, p.created_at DESC LIMIT 60`, [salonNow().today, req.user.id]);
   res.json(r.rows);
@@ -1844,7 +1864,7 @@ app.post('/api/posts/seen', requireAuth, asyncRoute(async (req, res) => {
   if (ids.length && req.user.role !== 'admin') await pool.query('INSERT INTO post_views(post_id,user_id) SELECT id,$2 FROM posts WHERE id = ANY($1) ON CONFLICT DO NOTHING', [ids, req.user.id]);
   res.json({ ok: true });
 }));
-app.get('/api/admin/posts', requireAdmin, asyncRoute(async (req, res) => {
+app.get('/api/admin/posts', need('offers'), asyncRoute(async (req, res) => {
   const now = salonNow();
   const r = await pool.query(`SELECT ${POST_COLS}, p.active,
       CASE WHEN NOT p.active THEN 'stopped' WHEN p.starts_on > $1::date THEN 'waiting' WHEN p.ends_on < $1::date THEN 'ended' ELSE 'live' END AS state,
@@ -1891,26 +1911,26 @@ async function savePost(req, res) {
   }
   res.status(id ? 200 : 201).json({ ok: true, id: out });
 }
-app.post('/api/admin/posts', requireAdmin, uploadMiddleware, asyncRoute(savePost));
-app.post('/api/admin/posts/:id', requireAdmin, uploadMiddleware, asyncRoute(savePost));
-app.patch('/api/admin/posts/:id', requireAdmin, asyncRoute(async (req, res) => {
+app.post('/api/admin/posts', need('offers'), uploadMiddleware, asyncRoute(savePost));
+app.post('/api/admin/posts/:id', need('offers'), uploadMiddleware, asyncRoute(savePost));
+app.patch('/api/admin/posts/:id', need('offers'), asyncRoute(async (req, res) => {
   if (typeof req.body.active !== 'boolean') return res.status(400).json({ error: 'Nothing to change.' });
   const r = await pool.query('UPDATE posts SET active=$1 WHERE id=$2 RETURNING id', [req.body.active, cleanText(req.params.id, 30)]);
   if (!r.rowCount) return res.status(404).json({ error: 'It was already deleted.' });
   res.json({ ok: true });
 }));
-app.delete('/api/admin/posts/:id', requireAdmin, asyncRoute(async (req, res) => {
+app.delete('/api/admin/posts/:id', need('offers'), asyncRoute(async (req, res) => {
   await pool.query('DELETE FROM posts WHERE id=$1', [cleanText(req.params.id, 30)]);
   res.json({ ok: true });
 }));
 
-app.get('/api/reviews', asyncRoute(async (req, res) => {
+app.get('/api/reviews', openTo('reviews'), asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT id, customer_name, rating, comment, created_at FROM reviews WHERE approved=TRUE ORDER BY created_at DESC LIMIT 40`);
   res.json(r.rows);
 }));
 
 // Completed visits by this person that have no review yet
-app.get('/api/my/reviewable', requireAuth, asyncRoute(async (req, res) => {
+app.get('/api/my/reviewable', unless('reviews'), asyncRoute(async (req, res) => {
   const r = await pool.query(
     `SELECT b.id, b.service_name, b.appointment_date FROM bookings b
      WHERE b.user_id=$1 AND b.status='Completed' AND NOT EXISTS (SELECT 1 FROM reviews v WHERE v.booking_id=b.id)
@@ -1918,7 +1938,7 @@ app.get('/api/my/reviewable', requireAuth, asyncRoute(async (req, res) => {
   res.json(r.rows);
 }));
 
-app.post('/api/reviews', requireAuth, asyncRoute(async (req, res) => {
+app.post('/api/reviews', unless('reviews'), asyncRoute(async (req, res) => {
   const rating = Number(req.body.rating);
   const comment = cleanText(req.body.comment, 500);
   const bookingId = cleanText(req.body.bookingId || '', 30);
@@ -1936,12 +1956,12 @@ app.post('/api/reviews', requireAuth, asyncRoute(async (req, res) => {
   res.status(201).json({ ...r.rows[0], message: 'Thank you! Your review will appear after approval.' });
 }));
 
-app.get('/api/admin/reviews', requireAdmin, asyncRoute(async (req, res) => {
+app.get('/api/admin/reviews', need('answer'), asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT * FROM reviews ORDER BY created_at DESC LIMIT 100`);
   res.json(r.rows);
 }));
 
-app.patch('/api/admin/reviews/:id', requireAdmin, asyncRoute(async (req, res) => {
+app.patch('/api/admin/reviews/:id', need('answer'), asyncRoute(async (req, res) => {
   const approved = !!req.body.approved;
   const r = await pool.query(`UPDATE reviews SET approved=$1 WHERE id=$2 RETURNING *`, [approved, cleanText(req.params.id, 30)]);
   if (!r.rowCount) return res.status(404).json({ error: 'Not found.' });
@@ -2009,6 +2029,7 @@ app.post('/api/admin/staff/assign', requireAdmin, asyncRoute(async (req, res) =>
   const names = (await pool.query('SELECT name FROM services WHERE id = ANY($1) ORDER BY name', [serviceIds])).rows.map(x => x.name), work = [...categories, ...names].join(', ');
   const place = (await pool.query("SELECT value FROM salon_settings WHERE key='salon_name'")).rows[0]?.value || salon.name, hello = `Hello ${person.full_name || ''}`.trim();
   if (person.role !== role) {
+    await perms.forget(pool, person.id);
     const text = role === 'staff' ? `${hello}, welcome to the team! You are now a worker at ${place}. Your services: ${work}. Open the app to see My work and Bookings. When you arrive, tap "I am here". Then take the first client in the queue.`
       : role === 'reception' ? `${hello}, welcome to the team! You are now the receptionist at ${place}. Open the app to confirm bookings, look after the queue and confirm payments.${work ? ` You also do: ${work}.` : ''}`
       : `${hello}, you now have owner access at ${place}.`;
@@ -2056,6 +2077,7 @@ app.post('/api/admin/staff/demote', requireAdmin, asyncRoute(async (req, res) =>
     if (admins.rows[0].c <= 1) return res.status(400).json({ error: 'Keep at least one admin.' });
   }
   await books.beforeLeaving(id);
+  await perms.forget(pool, id);
   const r = await pool.query(
     `UPDATE users SET role='client', staff_categories='', staff_services='', duty_since=NULL, updated_at=NOW() WHERE id=$1 AND role IN ('admin','staff','reception')
      RETURNING id,email,role`,
@@ -2091,13 +2113,13 @@ async function setDuty(id, on) {
   const r = await pool.query(`UPDATE users SET duty_since = CASE WHEN $2 THEN NOW() ELSE NULL END WHERE id=$1 AND role IN ('admin','staff','reception') RETURNING id, full_name, ${ON_DUTY} AS on_duty`, [id, on]);
   return r.rows[0];
 }
-app.patch('/api/my/duty', requireAuth, asyncRoute(async (req, res) => {
+app.patch('/api/my/duty', unless('duty'), asyncRoute(async (req, res) => {
   const u = await setDuty(req.user.id, req.body.on === true);
   if (!u) return res.status(403).json({ error: 'Only workers can do this.' });
   if (req.user.role === 'staff') push(await deskIds(), { title: u.on_duty ? `${u.full_name} is here` : `${u.full_name} has left`, body: u.on_duty ? 'At work now.' : 'Not at work now.', tab: 'queue', tag: 'duty-' + u.id });
   res.json({ onDuty: u.on_duty });
 }));
-app.patch('/api/desk/team/:id/duty', requireDesk, asyncRoute(async (req, res) => {
+app.patch('/api/desk/team/:id/duty', need('duty'), asyncRoute(async (req, res) => {
   const u = await setDuty(cleanText(req.params.id, 30), req.body.on === true);
   if (!u) return res.status(404).json({ error: 'Worker not found.' });
   res.json({ onDuty: u.on_duty });
@@ -2157,12 +2179,12 @@ function tellNext() {
   })().catch(e => console.warn('Queue:', e.message));
 }
 const slim = ({ queue_key, rank, queue_told, ...b }) => b;
-app.get('/api/desk/queue', requireDesk, asyncRoute(async (req, res) => {
-  const q = await queueRows();
+app.get('/api/desk/queue', need('queue', 'bookings'), asyncRoute(async (req, res) => {
+  const q = await queueRows(), open = allowed(req.user, 'phones'), slimmer = b => open ? slim(b) : { ...slim(b), phone: '' };
   const team = await pool.query(`SELECT id, full_name AS name, avatar_url, role, staff_categories, staff_services, ${ON_DUTY} AS on_duty FROM users WHERE ${SERVES} ORDER BY full_name`), busy = await busySpans(pool);
   res.json({
     today: q.now.today, mins: q.now.mins,
-    asks: q.asks.map(slim), coming: (await pool.query(COMING, [q.now.today])).rows, waiting: q.waiting.map(slim), serving: q.serving.map(slim), done: q.done.map(slim),
+    asks: q.asks.map(slimmer), coming: (await pool.query(COMING, [q.now.today])).rows.map(b => open ? b : { ...b, phone: '' }), waiting: q.waiting.map(slimmer), serving: q.serving.map(slimmer), done: q.done.map(slimmer),
     now: Date.now(),
     team: team.rows.map(u => ({ id: u.id, name: u.name || 'Worker', avatarUrl: u.avatar_url || '', onDuty: u.on_duty, cats: listOf(u.staff_categories), svcs: listOf(u.staff_services), spans: busy.filter(b => b.worker === u.id && b.date === q.now.today).map(b => [b.from, b.to]), with: q.serving.filter(b => b.worker_id === u.id && !b.work_done_at).map(b => b.customer_name), job: (b => b ? { client: b.customer_name, service: b.service_name, since: b.served_at, plan: b.duration } : null)(q.serving.find(b => b.worker_id === u.id && !b.work_done_at)) }))
   });
@@ -2187,7 +2209,7 @@ async function pickForQueue(body) {
   const offer = (await liveOffers(pool, salonNow().today)).get(svc.id) || null;
   return { svc, workerId, offer, price: offer ? offer.offer_price : svc.price };
 }
-app.post('/api/desk/walkins', requireDesk, asyncRoute(async (req, res) => {
+app.post('/api/desk/walkins', need('walkins'), asyncRoute(async (req, res) => {
   const name = cleanText(req.body.name, 100), phone = cleanText(req.body.phone, 30).replace(/[\s()-]/g, '');
   if (name.length < 2) return res.status(400).json({ error: 'Write the name.' });
   if (phone && !normPhone(phone)) return res.status(400).json({ error: 'That phone number is not complete. You can also leave it empty.' });
@@ -2230,7 +2252,7 @@ async function queueStep(b, step, body) {
     const who = await workerName(pool, worker);
     if (n.user_id) push([n.user_id], { title: 'It is your turn', body: `${n.service_name}${who ? ` with ${who}` : ''}. Please come in.`, tab: 'home' });
     const owed = await books.owed(n.id);
-    if (owed > 0) push(await deskIds(body.by), { title: 'Confirm payment', body: `${n.customer_name}: ${n.service_name}, ${salon.currency} ${owed.toLocaleString('en-KE')}`, tab: 'queue', tag: 'pay-' + n.id, loud: true });
+    if (owed > 0) push(await deskIds(body.by, 'pay'), { title: 'Confirm payment', body: `${n.customer_name}: ${n.service_name}, ${salon.currency} ${owed.toLocaleString('en-KE')}`, tab: 'queue', tag: 'pay-' + n.id, loud: true });
     if (body.by !== worker) push([worker], { title: 'Your next client', body: `${n.customer_name}: ${n.service_name}`, tab: 'work' });
     return n;
   }
@@ -2241,7 +2263,7 @@ async function queueStep(b, step, body) {
     if (owed > 0 && !body.worker_did) return { error: 'Confirm the payment first. Then the service can be completed.' };
     const n = await set('work_done_at=COALESCE(work_done_at, NOW())');
     if (await completeVisit(b.id)) return n;
-    push(await deskIds(), { title: 'Confirm payment', body: `${n.customer_name} is finished: ${n.service_name}, ${salon.currency} ${owed.toLocaleString('en-KE')}`, tab: 'queue', tag: 'pay-' + n.id, loud: true });
+    push(await deskIds(null, 'pay'), { title: 'Confirm payment', body: `${n.customer_name} is finished: ${n.service_name}, ${salon.currency} ${owed.toLocaleString('en-KE')}`, tab: 'queue', tag: 'pay-' + n.id, loud: true });
     return { ...n, waitingPay: true };
   }
   if (step === 'back') { // one step back, for a wrong tap
@@ -2267,10 +2289,11 @@ async function queueStep(b, step, body) {
   }
   return { error: 'Unknown step.' };
 }
-app.patch('/api/desk/queue/:id', requireDesk, asyncRoute(async (req, res) => {
+app.patch('/api/desk/queue/:id', need('queue'), asyncRoute(async (req, res) => {
   const f = await pool.query('SELECT * FROM bookings WHERE id=$1', [cleanText(req.params.id, 30)]);
   if (!f.rowCount) return res.status(404).json({ error: 'Booking not found.' });
   const step = cleanText(req.body.step, 10);
+  if (step === 'arrive' && f.rows[0].status === 'Requested' && !allowed(req.user, 'confirm')) return res.status(403).json(perms.NO);
   if (step === 'serve') return res.status(403).json({ error: 'Only the worker can start, in their own app.' });
   if (step === 'finish' && req.user.role !== 'admin') return res.status(403).json({ error: 'Only the worker can finish, in their own app.' });
   const out = await queueStep(f.rows[0], step, { by: req.user.id });
@@ -2279,15 +2302,16 @@ app.patch('/api/desk/queue/:id', requireDesk, asyncRoute(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// ---- A worker's own page: only the work given to them, and never the phone number ----
+// ---- A worker's own page: only the work given to them. The phone number shows only when the owner allows it ----
 app.get('/api/my/work', requireAuth, asyncRoute(async (req, res) => {
   if (!req.user.serves) return res.status(403).json({ error: 'Only for workers.' });
   const now = salonNow();
   const [q, next, me] = await Promise.all([queueRows(),
-    pool.query("SELECT id, customer_name, service_name, duration, appointment_date, appointment_time, notes FROM bookings WHERE worker_id=$1 AND status='Confirmed' AND queue_state IS NULL AND appointment_date > $2::date ORDER BY appointment_date, appointment_time LIMIT 60", [req.user.id, now.today]),
+    pool.query("SELECT id, customer_name, phone, service_name, duration, appointment_date, appointment_time, notes FROM bookings WHERE worker_id=$1 AND status='Confirmed' AND queue_state IS NULL AND appointment_date > $2::date ORDER BY appointment_date, appointment_time LIMIT 60", [req.user.id, now.today]),
     pool.query(`SELECT ${ON_DUTY} AS on_duty FROM users WHERE id=$1`, [req.user.id])]);
-  const mine = l => l.filter(b => b.worker_id === req.user.id).map(b => ({ id: b.id, customer_name: b.customer_name, service_name: b.service_name, duration: b.duration, appointment_date: b.appointment_date, appointment_time: b.appointment_time, notes: b.notes, walk_in: b.walk_in, arrived_at: b.arrived_at, served_at: b.served_at, work_done_at: b.work_done_at, here: b.here, no: b.no, asked: b.worker_asked, paid: b.price <= b.paid }));
-  res.json({ now: Date.now(), onDuty: me.rows[0].on_duty, waiting: mine(q.waiting), serving: mine(q.serving), done: mine(q.done), next: next.rows });
+  const tel = b => req.user.role === 'admin' || allowed(req.user, 'phones') ? b.phone || '' : '';
+  const mine = l => l.filter(b => b.worker_id === req.user.id).map(b => ({ id: b.id, phone: tel(b), customer_name: b.customer_name, service_name: b.service_name, duration: b.duration, appointment_date: b.appointment_date, appointment_time: b.appointment_time, notes: b.notes, walk_in: b.walk_in, arrived_at: b.arrived_at, served_at: b.served_at, work_done_at: b.work_done_at, here: b.here, no: b.no, asked: b.worker_asked, paid: b.price <= b.paid }));
+  res.json({ now: Date.now(), onDuty: me.rows[0].on_duty, waiting: mine(q.waiting), serving: mine(q.serving), done: mine(q.done), next: blocked(req.user, 'coming') ? [] : next.rows.map(b => ({ ...b, phone: tel(b) })) });
 }));
 app.patch('/api/my/work/:id', requireAuth, asyncRoute(async (req, res) => {
   const step = cleanText(req.body.step, 10);
@@ -2318,12 +2342,13 @@ async function ordersFor(q, user) {
   // The minutes this work takes: from now, or from its time if that comes later
   const span = b => { const a = b.here || b.appointment_date < line.now.today ? now : Math.max(now, toMins(b.appointment_time)); return [a, a + Number(b.duration)]; };
   const mine = line.waiting.filter(b => b.worker_id === user.id), busy = line.serving.find(b => b.worker_id === user.id && !b.work_done_at);
-  const free = line.waiting.filter(b => !b.worker_id && fits(b)), clash = b => mine.some(m => span(m)[0] < span(b)[1] && span(b)[0] < span(m)[1]);
+  const may = !blocked(user, 'take');
+  const free = may ? line.waiting.filter(b => !b.worker_id && fits(b)) : [], clash = b => mine.some(m => span(m)[0] < span(b)[1] && span(b)[0] < span(m)[1]);
   // One client at a time: somebody they took, or who is here for them, comes first
   const hold = mine.find(b => b.taken_at || b.here);
   const first = u.on_duty && !busy && !hold ? free.find(b => !clash(b)) : null;
   const show = b => ({ id: b.id, no: b.no, customer_name: b.customer_name, service_name: b.service_name, duration: b.duration, appointment_date: b.appointment_date, appointment_time: b.appointment_time, notes: b.notes, walk_in: !!b.walk_in, here: !!b.here, arrived_at: b.arrived_at || null, asked: b.worker_asked, isNew: !seen.has(b.id) });
-  const coming = (await q.query(COMING, [line.now.today])).rows.filter(b => b.worker_id === user.id || (!b.worker_id && (cats.includes(b.category) || svcs.includes(b.service_id))));
+  const coming = blocked(user, 'coming') ? [] : (await q.query(COMING, [line.now.today])).rows.filter(b => b.worker_id === user.id || (may && !b.worker_id && (cats.includes(b.category) || svcs.includes(b.service_id))));
   return { onDuty: u.on_duty, busy: busy ? busy.customer_name : '', hold: hold ? hold.customer_name : '', take: first ? first.id : null, free: free.map(b => ({ ...show(b), clash: clash(b) })), mine: mine.map(show), coming: coming.map(b => ({ ...show(b), mine: b.worker_id === user.id })) };
 }
 const requireWorker = (req, res, next) => requireAuth(req, res, () => !req.user.serves ? res.status(403).json({ error: 'Only for workers.' }) : next());
@@ -2333,7 +2358,7 @@ app.post('/api/my/orders/seen', requireWorker, asyncRoute(async (req, res) => {
   if (ids.length) await pool.query('INSERT INTO order_views(booking_id,user_id) SELECT id,$2 FROM bookings WHERE id = ANY($1) ON CONFLICT DO NOTHING', [ids, req.user.id]);
   res.json({ ok: true });
 }));
-app.post('/api/my/orders/:id/take', requireWorker, asyncRoute(async (req, res) => {
+app.post('/api/my/orders/:id/take', requireWorker, unless('take'), asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30), c = await pool.connect();
   let b, error;
   try {
@@ -2358,7 +2383,7 @@ app.post('/api/my/orders/:id/take', requireWorker, asyncRoute(async (req, res) =
   tellNext();
   res.json({ ok: true });
 }));
-app.post('/api/my/orders/:id/release', requireWorker, asyncRoute(async (req, res) => {
+app.post('/api/my/orders/:id/release', requireWorker, unless('giveback'), asyncRoute(async (req, res) => {
   const b = (await pool.query("UPDATE bookings SET worker_id=NULL, taken_at=NULL, updated_at=NOW() WHERE id=$1 AND worker_id=$2 AND NOT worker_asked AND status='Confirmed' AND COALESCE(queue_state,'waiting')='waiting' RETURNING *", [cleanText(req.params.id, 30), req.user.id])).rows[0];
   if (!b) return res.status(409).json({ error: 'You cannot give this one back. Please tell the desk.' });
   await announce(b, { title: 'A client needs a worker', except: req.user.id });
@@ -2378,7 +2403,7 @@ async function callAgain() {
 }
 
 // ---- The client's own place, and the poster at the door ----
-app.get('/api/my/queue', requireAuth, asyncRoute(async (req, res) => {
+app.get('/api/my/queue', unless('place'), asyncRoute(async (req, res) => {
   const { waiting, serving, now } = await queueRows(), me = x => x.user_id === req.user.id;
   const b = serving.find(x => me(x) && !x.work_done_at) || waiting.find(x => me(x) && x.here) || waiting.find(me);
   if (b) return res.json({ id: b.id, state: b.queue_state || 'booked', today: true, no: (b.before ?? 0) + 1, service: b.service_name, worker: b.worker_name || '', before: b.before ?? 0, time: b.walk_in ? '' : String(b.appointment_time).slice(0, 5), early: b.walk_in || b.appointment_date < now.today || toMins(b.appointment_time) <= now.mins ? '' : String(b.appointment_time).slice(0, 5) });
@@ -2386,12 +2411,12 @@ app.get('/api/my/queue', requireAuth, asyncRoute(async (req, res) => {
   res.json(c ? { id: c.id, state: 'booked', today: false, no: c.no, service: c.service_name, worker: c.worker_name || '', before: c.no - 1, day: c.appointment_date, time: String(c.appointment_time).slice(0, 5) } : null);
 }));
 const sameDoor = async code => { const a = Buffer.from(await doorCode()), b = Buffer.from(String(code || '')); return a.length === b.length && crypto.timingSafeEqual(a, b); };
-app.post('/api/queue/check', requireAuth, bookingLimiter, asyncRoute(async (req, res) => {
+app.post('/api/queue/check', unless('join'), bookingLimiter, asyncRoute(async (req, res) => {
   if (!(await sameDoor(req.body.code))) return res.status(403).json({ error: 'This code is old. Please scan the poster at our door again, or ask at the desk.' });
   const q = await queueRows();
   res.json({ inQueue: [...q.waiting.filter(b => b.here), ...q.serving].some(b => b.user_id === req.user.id), booked: [...q.waiting.filter(b => !b.here), ...q.asks].filter(b => b.user_id === req.user.id).map(b => ({ id: b.id, service: b.service_name, time: String(b.appointment_time).slice(0, 5) })) });
 }));
-app.post('/api/queue/join', requireAuth, bookingLimiter, asyncRoute(async (req, res) => {
+app.post('/api/queue/join', unless('join'), bookingLimiter, asyncRoute(async (req, res) => {
   if (!(await sameDoor(req.body.code))) return res.status(403).json({ error: 'This code is old. Please scan the poster at our door again, or ask at the desk.' });
   const q = await queueRows();
   if ([...q.waiting.filter(b => b.here), ...q.serving].some(b => b.user_id === req.user.id)) return res.status(409).json({ error: 'You are already in the queue.', code: 'already' });
@@ -2402,7 +2427,7 @@ app.post('/api/queue/join', requireAuth, bookingLimiter, asyncRoute(async (req, 
     if (out.error) return res.status(409).json({ error: out.error });
     push(await deskIds(), { title: 'A booked client is here', body: `${out.customer_name}: ${out.service_name}`, tab: 'queue' });
   } else {
-    const p = await pickForQueue(req.body);
+    const p = await pickForQueue(blocked(req.user, 'pick') ? { ...req.body, worker: '' } : req.body);
     if (p.error) return res.status(400).json({ error: p.error });
     const name = req.user.fullName || 'Client';
     await announceId(await addToQueue({ ...p, name, phone: req.user.phone || '', userId: req.user.id }));

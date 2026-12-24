@@ -107,8 +107,11 @@ function refundSheet(b, done) {
 // ================= THE MONEY PAGE =================
 let moneyView = 'record', moneyAt = { kind: 'day', at: '' };
 async function renderMoney(host) {
-  const owner = user.role === 'admin', views = { record: ['Record', viewRecord], pay: ['Payments', viewPayments], spend: ['Expenses', viewExpenses], workers: ['Worker pay', viewWorkers], months: ['Months', viewMonths], ways: ['Ways to pay', viewWays] };
-  if (!owner) { host.innerHTML = '<div class="mv"></div>'; return viewPayments(host.firstChild); }
+  const owner = user.role === 'admin', all = { record: ['Record', viewRecord, 'money'], pay: ['Payments', viewPayments, 'pay'], spend: ['Expenses', viewExpenses, 'expenses'], workers: ['Worker pay', viewWorkers], months: ['Months', viewMonths], ways: ['Ways to pay', viewWays] };
+  // Others see only the parts that the owner switched on
+  const views = owner ? all : Object.fromEntries(Object.entries(all).filter(([, v]) => v[2] && can(v[2])));
+  if (!views[moneyView]) moneyView = Object.keys(views)[0];
+  if (Object.keys(views).length === 1) { host.innerHTML = '<div class="mv"></div>'; return views[moneyView][1](host.firstChild); }
   host.innerHTML = `<div class="chips scroll" id="mvChips">${Object.entries(views).map(([k, v]) => `<button type="button" data-mv="${k}">${v[0]}${k === 'pay' ? ' <b class="hidden" data-badge="topay"></b>' : ''}</button>`).join('')}</div><div class="mv"></div>`;
   const show = async k => {
     moneyView = k;
@@ -163,10 +166,10 @@ async function viewRecord(box) {
   await load();
 }
 function lineSheet(l, closed, done) {
-  const paid = l.amount, b = { id: l.booking, customer_name: l.client, service_name: l.service, price: l.price, worker: l.worker, started: l.started, finished: l.finished };
+  const own = user.role === 'admin', paid = l.amount, b = { id: l.booking, customer_name: l.client, service_name: l.service, price: l.price, worker: l.worker, started: l.started, finished: l.finished };
   const box = openSheet(l.client, `<div class="stack"><dl class="sums"><div><dt>${esc(l.service)}</dt><dd>${money(l.amount)}</dd></div><div><dt>Price</dt><dd>${money(l.price)}</dd></div>${l.receipt ? `<div><dt>Receipt</dt><dd>${esc(l.receipt)}</dd></div><div><dt>Recorded by</dt><dd>${esc(l.by)}</dd></div>` : ''}</dl>
-    ${l.receipt ? '<button type="button" class="btn btn-main" data-a="receipt">Open the receipt</button>' : ''}${closed ? '<p class="quiet">This month is closed, so it cannot change. You can still give money back today.</p>' : '<button type="button" class="btn btn-soft" data-a="fix">Correct price, worker or time</button>'}
-    ${l.receipt && l.kind !== 'refund' && paid > 0 ? '<button type="button" class="btn btn-line" data-a="back">Give money back</button>' : ''}${l.receipt && !closed ? '<button type="button" class="btn btn-line" data-a="cancel">Cancel this record, it was a mistake</button>' : ''}</div>`);
+    ${l.receipt ? '<button type="button" class="btn btn-main" data-a="receipt">Open the receipt</button>' : ''}${!own ? '' : closed ? '<p class="quiet">This month is closed, so it cannot change. You can still give money back today.</p>' : '<button type="button" class="btn btn-soft" data-a="fix">Correct price, worker or time</button>'}
+    ${own && l.receipt && l.kind !== 'refund' && paid > 0 ? '<button type="button" class="btn btn-line" data-a="back">Give money back</button>' : ''}${own && l.receipt && !closed ? '<button type="button" class="btn btn-line" data-a="cancel">Cancel this record, it was a mistake</button>' : ''}</div>`);
   box.firstChild.addEventListener('click', async e => {
     const a = e.target.closest('[data-a]')?.dataset.a;
     if (a === 'receipt') receiptSheet(l.id);
@@ -189,18 +192,18 @@ async function viewPayments(box) {
       <section class="card rows"><h2>Finished, not fully paid <b class="count">${d.owed.length}</b></h2>${d.owed.map(b => item(esc(b.customer_name), `<span>${esc(b.service_name)}, ${esc(dayWord(b.day))}</span><span>Left to pay: <b>${money(b.price - b.paid)}</b></span>`, `<button type="button" class="btn btn-main" data-pay="${esc(b.id)}">Confirm payment</button>`)).join('') || '<p class="quiet">Everybody has paid.</p>'}</section>
       ${owner && d.lost.length ? `<section class="card rows"><h2>Paid, but the visit did not happen</h2>${d.lost.map(b => item(`${esc(b.customer_name)}, ${money(b.paid)}`, `<span>${esc(b.service_name)}, ${b.status === 'Missed' ? 'did not come' : 'cancelled'}</span>`, `<button type="button" class="btn btn-soft" data-keep="${esc(b.id)}">Keep it</button><button type="button" class="btn btn-line" data-back="${esc(b.id)}">Give back</button>`)).join('')}</section>` : ''}
       <section class="card rows"><h2>Recorded today <b class="count">${d.taken.filter(p => p.status === 'ok').length}</b></h2>${d.taken.map(p => item(`${esc(p.customer_name)}, ${p.status === 'cancelled' ? `<s>${money(p.amount + p.tip)}</s>` : money(p.amount + p.tip)}`, `<span>${esc(p.service_name)}, ${esc(p.way)} ${esc(p.code)}</span><span>${esc(p.receipt)}, by ${esc(p.by_name)}${p.status === 'cancelled' ? `. Cancelled: ${esc(p.cancel_reason)}` : ''}</span>`, `<button type="button" class="btn btn-soft" data-receipt="${esc(p.id)}">Receipt</button>`)).join('') || '<p class="quiet">No payments today yet.</p>'}</section></div>
-      <form class="card form" id="cashForm"><h2>Count the cash</h2><p class="quiet">Do this at the end of the day.</p>
+      ${!c ? '' : `<form class="card form" id="cashForm"><h2>Count the cash</h2><p class="quiet">Do this at the end of the day.</p>
         <label>Cash in the drawer this morning<input name="opening" type="number" inputmode="numeric" min="0" step="1" required value="${c.opening}"></label>
         <dl class="sums"><div><dt>Cash received today</dt><dd>${money(c.in)}</dd></div>${c.shop ? `<div><dt>Cash from the shop today</dt><dd>${money(c.shop)}</dd></div>` : ''}<div><dt>Cash paid out today</dt><dd>${minus(c.out)}</dd></div><div class="end"><dt>There should be</dt><dd id="cashShould">${money(c.should)}</dd></div></dl>
         <label>Cash you counted now<input name="counted" type="number" inputmode="numeric" min="0" step="1" required value="${c.counted ?? ''}"></label><label>Cash you leave for tomorrow<input name="left" type="number" inputmode="numeric" min="0" step="1" required value="${c.left ?? ''}"></label><label>Note, if any<input name="note" maxlength="200" value="${esc(c.note)}"></label>
-        <p class="pay-sum" id="cashSay" aria-live="polite"></p><div class="feedback" aria-live="polite"></div><button type="submit" class="btn btn-main big">Save the count</button></form></div>`;
-    const f = $('#cashForm'), draw = () => {
+        <p class="pay-sum" id="cashSay" aria-live="polite"></p><div class="feedback" aria-live="polite"></div><button type="submit" class="btn btn-main big">Save the count</button></form>`}</div>`;
+    const f = c && $('#cashForm'), draw = () => {
       const should = Number(f.opening.value || 0) + c.in + c.shop - c.out, diff = Number(f.counted.value) - should;
       $('#cashShould').textContent = money(should);
       $('#cashSay').textContent = f.counted.value === '' ? '' : diff === 0 ? 'It matches exactly.' : diff > 0 ? `There is ${money(diff)} too much.` : `${money(-diff)} is missing.`;
     };
-    f.addEventListener('input', draw); draw();
-    onSave(f, async () => { await send('/api/desk/cash', { opening: Number(f.opening.value), counted: Number(f.counted.value), left: Number(f.left.value), note: f.note.value }); toast('Count saved'); load(); });
+    if (f) f.addEventListener('input', draw), draw();
+    if (f) onSave(f, async () => { await send('/api/desk/cash', { opening: Number(f.opening.value), counted: Number(f.counted.value), left: Number(f.left.value), note: f.note.value }); toast('Count saved'); load(); });
     box.onclick = async e => {
       const g = k => e.target.closest(`[data-${k}]`)?.dataset[k];
       try {
@@ -227,8 +230,8 @@ async function viewExpenses(box) {
     const r = await api(`/api/admin/money?kind=month&at=${spendMonth}-01`);
     if (!box.isConnected) return;
     box.innerHTML = `<div class="period"><label class="inline">Month <input type="month" id="spMonth" value="${spendMonth}" max="${today.slice(0, 7)}"></label>${r.closed ? '<span class="pill pill-Completed">Closed</span>' : ''}</div>
-      <div class="two"><section class="card rows"><h2>Expenses <b class="count">${r.expenses.length}</b></h2>${[...r.expenses].reverse().map(e => `<article class="bk pay-row"><div class="bk-main"><strong>${esc(e.kind)}, ${money(e.amount)}</strong><span>${esc(niceDay(e.day))}, ${esc(e.way)}</span>${e.note ? `<em>${esc(e.note)}</em>` : ''}</div><div class="bk-act">${r.closed ? '' : `<button type="button" class="btn btn-line" data-x="${esc(e.id)}">Cancel</button>`}</div></article>`).join('') || '<p class="quiet">No expenses this month.</p>'}</section>
-      <section class="card"><h2>This month</h2><dl class="sums">${Object.entries(r.byExpense).map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${money(v)}</dd></div>`).join('')}<div class="end"><dt>Total expenses</dt><dd>${money(r.totals.expenses)}</dd></div></dl><p class="quiet">This total is taken off your profit by itself.</p></section></div>`;
+      <div class="two"><section class="card rows"><h2>Expenses <b class="count">${r.expenses.length}</b></h2>${[...r.expenses].reverse().map(e => `<article class="bk pay-row"><div class="bk-main"><strong>${esc(e.kind)}, ${money(e.amount)}</strong><span>${esc(niceDay(e.day))}, ${esc(e.way)}</span>${e.note ? `<em>${esc(e.note)}</em>` : ''}</div><div class="bk-act">${r.closed || user.role !== 'admin' ? '' : `<button type="button" class="btn btn-line" data-x="${esc(e.id)}">Cancel</button>`}</div></article>`).join('') || '<p class="quiet">No expenses this month.</p>'}</section>
+      <section class="card"><h2>This month</h2><dl class="sums">${Object.entries(r.byExpense).map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${money(v)}</dd></div>`).join('')}<div class="end"><dt>Total expenses</dt><dd>${money(r.totals.expenses)}</dd></div></dl>${user.role === 'admin' ? '<p class="quiet">This total is taken off your profit by itself.</p>' : ''}</section></div>`;
     $('#spMonth').addEventListener('change', e => { if (e.target.value) { spendMonth = e.target.value; load(); } });
     box.onclick = async e => { const x = e.target.closest('[data-x]'); if (!x) return; const why = askWhy('Cancel this expense?'); if (why === null) return; try { await send(`/api/admin/expenses/${encodeURIComponent(x.dataset.x)}/cancel`, { reason: why }); toast('Cancelled'); load(); } catch (err) { toast(err.message); } };
   };

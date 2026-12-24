@@ -4,7 +4,10 @@
 // ---------------------------------------------------------------------------
 
 const isDesk = () => !!user && ['admin', 'reception'].includes(user.role);
-const homeTab = () => ({ admin: 'overview', reception: 'queue', staff: 'work' })[user?.role] || 'home';
+// What the owner switched on for this person. off() is for things everybody has in their own account.
+const can = key => !!user && (user.role === 'admin' || (user.can || []).includes(key));
+const off = key => !!user && (user.no || []).includes(key);
+const homeTab = () => { const t = { admin: 'overview', reception: 'queue', staff: 'work' }[user?.role] || 'home'; return canOpen(t) ? t : navOf().flatMap(g => g[1])[0][0]; };
 const agoText = t => { const m = Math.max(0, Math.round((Date.now() - new Date(t)) / 60000)); return m < 1 ? 'just now' : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; };
 const doesIt = (w, s) => w.cats.includes(s.category) || w.svcs.includes(s.id);
 
@@ -50,7 +53,7 @@ async function renderQueue(host) {
   const item = (s, label, bad) => `<button type="button" ${bad ? 'class="bad"' : ''} data-step="${s}">${label}</button>`;
   const step2 = (s, label) => item(s, label);
   // The desk only confirms the payment. Starting and finishing belong to the worker.
-  const due = b => b.price > b.paid ? (b.sent ? '<button type="button" class="btn btn-main" data-goto="money">Check payment</button>' : '<button type="button" class="btn btn-main" data-topay>Confirm payment</button>') : '';
+  const due = b => b.price > b.paid && can('pay') ? (b.sent ? '<button type="button" class="btn btn-main" data-goto="money">Check payment</button>' : '<button type="button" class="btn btn-main" data-topay>Confirm payment</button>') : '';
   const contact = b => [b.phone && `<a href="tel:${esc(b.phone)}">Call</a>`];
   const draw = () => {
     const part = (title, list, empty, row) => `<section class="card rows"><h2>${title} <b class="count">${list.length}</b></h2>${list.map(row).join('') || `<p class="quiet">${empty}</p>`}</section>`;
@@ -151,7 +154,8 @@ function walkSheet(team, done) {
 // ================= A WORKER'S OWN PAGE =================
 async function renderWork(host) {
   let sig = '';
-  const row = (b, act, sub) => `<li><time>${hhmm(b.appointment_time)}</time><div><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${duration(b.duration)}</span><span>${sub}</span>${b.notes ? `<span>Note: ${esc(b.notes)}</span>` : ''}</div>${act}</li>`;
+  const tel = b => b.phone ? `<span><a href="tel:${esc(b.phone)}">Call ${esc(localPhone(b.phone))}</a></span>` : '';
+  const row = (b, act, sub) => `<li><time>${hhmm(b.appointment_time)}</time><div><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${duration(b.duration)}</span><span>${sub}</span>${b.notes ? `<span>Note: ${esc(b.notes)}</span>` : ''}${tel(b)}</div>${act}</li>`;
   const load = async () => {
     const w = await api('/api/my/work'), s = JSON.stringify({ ...w, now: 0 }) + Math.floor(Date.now() / 60000);
     setClock(w);
@@ -164,7 +168,7 @@ async function renderWork(host) {
       + part('Finished today', w.done.map(b => row(b, '', tookText(b) || 'Done')));
     host.innerHTML = `<header class="hello"><div><h1>${greeting()}${user.fullName ? ', ' + esc(firstName(user.fullName)) : ''}</h1><p>${w.onDuty ? 'You are at work' : 'You are not at work'}</p></div></header>
       <button type="button" class="btn big ${w.onDuty ? 'btn-line' : 'btn-main'}" data-on="${!w.onDuty}">${w.onDuty ? 'I have left' : 'I am here'}</button>
-      <div class="alert-slot"></div>${now || '<div class="empty">You have no client yet. Open Bookings and take the first one.</div>'}<button type="button" class="btn btn-soft big" data-goto="orders">Open Bookings <b class="badge hidden" data-badge="orders"></b></button><div id="earnSlot"></div>`;
+      <div class="alert-slot"></div>${now || `<div class="empty">You have no client yet. ${off('take') ? 'The desk will give you one.' : 'Open Bookings and take the first one.'}</div>`}<button type="button" class="btn btn-soft big" data-goto="orders">Open Bookings <b class="badge hidden" data-badge="orders"></b></button><div id="earnSlot"></div>`;
     earnCard(host.querySelector('#earnSlot')).catch(() => {});
     alertCard(host.querySelector('.alert-slot'), 'Know when a client is waiting for you, even when the app is closed.');
     checkUnread();
@@ -203,9 +207,9 @@ async function renderOrders(host) {
     const row = (b, act, day) => `<article class="bk q ${b.id === o.take ? 'take' : ''}" data-id="${esc(b.id)}"><div class="date"><strong>${b.no}</strong></div>
       <div class="bk-main"><strong>${esc(b.customer_name)}${fresh.has(b.id) ? ' <span class="pill new">New</span>' : ''}</strong><span>${esc(b.service_name)}, ${duration(b.duration)}</span><span>${day ? `${dayWord(b.appointment_date)} at ${hhmm(b.appointment_time)}` : `${b.walk_in ? 'Walk-in' : `Booked for ${hhmm(b.appointment_time)}`}. ${b.here ? `Here, waiting ${agoText(b.arrived_at)}` : 'Not here yet'}`}${b.asked && (b.mine || !day) ? '. Asked for you' : ''}</span>${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div><div class="bk-act">${act}</div></article>`;
     const part = (t, list, empty) => list.length || empty ? `<section class="card rows"><h2>${t} <b class="count">${list.length}</b></h2>${list.join('') || `<p class="quiet">${empty}</p>`}</section>` : '';
-    const say = !o.onDuty ? 'Tap "I am here" to take clients.' : o.busy ? `You are with ${esc(o.busy)}. Finish first, then take the next client.` : o.hold ? `You already have ${esc(o.hold)}. Serve them first, or give them back.` : o.take ? 'You are free. Take the first client.' : o.free.length ? 'You already have clients at these times.' : 'You are free. A new booking will ring here.';
+    const say = off('take') ? 'The desk gives you your clients. They show here.' : !o.onDuty ? 'Tap "I am here" to take clients.' : o.busy ? `You are with ${esc(o.busy)}. Finish first, then take the next client.` : o.hold ? `You already have ${esc(o.hold)}. Serve them first, or give them back.` : o.take ? 'You are free. Take the first client.' : o.free.length ? 'You already have clients at these times.' : 'You are free. A new booking will ring here.';
     host.innerHTML = `<section class="card take-say"><p>${say}</p>${o.onDuty ? '' : '<button type="button" class="btn btn-main" data-here>I am here</button>'}</section><div class="alert-slot"></div>
-      ${part('Clients to take', o.free.map(b => row(b, b.id === o.take ? '<button type="button" class="btn btn-main" data-take>Take this client</button>' : b.clash && !o.busy && !o.hold ? '<span class="quiet">You are booked then</span>' : '')), 'Nobody needs a worker now.')}
+      ${off('take') ? '' : part('Clients to take', o.free.map(b => row(b, b.id === o.take ? '<button type="button" class="btn btn-main" data-take>Take this client</button>' : b.clash && !o.busy && !o.hold ? '<span class="quiet">You are booked then</span>' : '')), 'Nobody needs a worker now.')}
       ${part('Your clients today', o.mine.map(b => row(b, `<button type="button" class="btn btn-soft" data-goto="work">Open</button>${b.asked ? '' : '<button type="button" class="link" data-free>Give back</button>'}`)))}
       ${part('Next days', o.coming.map(b => row(b, b.mine ? '<span class="quiet">Yours</span>' : '', true)))}`;
     alertCard(host.querySelector('.alert-slot'), 'Your phone rings for new bookings, even when the app is closed.');

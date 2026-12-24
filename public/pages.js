@@ -10,15 +10,15 @@ const NAV = {
     ['Set up', [['settings', 'Settings', 'sliders'], ['profile', 'My profile', 'key']]]
   ],
   client: [
-    ['', [['home', 'Home', 'home'], ['book', 'Book', 'plus'], ['mybookings', 'Bookings', 'calendar'], ['messages', 'Messages', 'chat']]],
-    ['', [['news', 'Offers and news', 'tag'], ['gallery', 'Our work', 'image'], ['review', 'Reviews', 'star'], ['profile', 'Profile', 'person']]]
+    ['', [['home', 'Home', 'home'], ['book', 'Book', 'plus', 'book'], ['mybookings', 'Bookings', 'calendar'], ['messages', 'Messages', 'chat']]],
+    ['', [['news', 'Offers and news', 'tag', 'news'], ['gallery', 'Our work', 'image', 'gallery'], ['review', 'Reviews', 'star', 'reviews'], ['profile', 'Profile', 'person']]]
   ],
   staff: [
-    ['', [['work', 'My work', 'check'], ['orders', 'Bookings', 'calendar'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]],
-    ['For yourself', [['book', 'Book a service', 'plus'], ['mybookings', 'My own bookings', 'calendar']]]
+    ['', [['work', 'My work', 'check'], ['orders', 'Bookings', 'calendar'], ['messages', 'Messages', 'chat'], ['shop', 'Shop', 'bag', 'shop'], ['news', 'Offers and news', 'tag', 'news'], ['profile', 'Profile', 'person']]],
+    ['For yourself', [['book', 'Book a service', 'plus', 'book'], ['mybookings', 'My own bookings', 'calendar']]]
   ],
   reception: [
-    ['', [['queue', 'Queue', 'queue'], ['bookings', 'Bookings', 'calendar'], ['money', 'Payments', 'coins'], ['shop', 'Shop', 'bag'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]]
+    ['', [['queue', 'Queue', 'queue', 'queue'], ['bookings', 'Bookings', 'calendar', 'bookings'], ['money', 'Payments', 'coins', 'pay money expenses'], ['shop', 'Shop', 'bag', 'shop'], ['messages', 'Messages', 'chat'], ['clients', 'Clients', 'person', 'clients'], ['services', 'Services', 'list', 'services'], ['offers', 'Write offers', 'tag', 'offers'], ['gallery', 'Gallery', 'image', 'pictures'], ['reviews', 'Reviews', 'star', 'answer'], ['news', 'Offers and news', 'tag', 'news'], ['profile', 'Profile', 'person']]]
   ]
 };
 const BOTTOM = {
@@ -36,13 +36,14 @@ let tabRun = 0;
 const badge = tab => ['messages', 'bookings', 'orders', 'news', 'money'].includes(tab) ? `<b class="badge hidden" data-badge="${tab}"></b>` : '';
 
 // An owner who also serves clients gets the worker pages too
-const navOf = () => user.role === 'admin' && user.serves ? [NAV.admin[0], ['Your own clients', [['work', 'My work', 'check'], ['orders', 'Take clients', 'plus']]], ...NAV.admin.slice(1)] : NAV[user.role] || NAV.client;
+const navOf = () => user.role === 'admin' && user.serves ? [NAV.admin[0], ['Your own clients', [['work', 'My work', 'check'], ['orders', 'Take clients', 'plus']]], ...NAV.admin.slice(1)] : user.role === 'admin' ? NAV.admin : (NAV[user.role] || NAV.client).map(([t, l]) => [t, l.filter(x => !x[3] || x[3].split(' ').some(can))]);
 function renderDashTabs() {
+  document.body.dataset.no = (user.no || []).join(' '); // the style sheet hides the buttons that are switched off
   const groups = navOf();
   $('#dashTabs').innerHTML = groups.map(([title, items]) => `<div class="nav-group">${title ? `<p>${title}</p>` : ''}${items.map(([t, label, icon]) =>
-    `<button type="button" class="dash-tab" data-tab="${t}">${ic(icon)}<span>${label}</span>${badge(t)}</button>`).join('')}</div>`).join('');
+    `<button type="button" class="dash-tab" data-tab="${t}">${ic(icon)}<span>${t === 'money' && (can('money') || can('expenses')) ? 'Money' : label}</span>${badge(t)}</button>`).join('')}</div>`).join('');
   const all = groups.flatMap(g => g[1]);
-  $('#bottomNav').innerHTML = (BOTTOM[user.role] || BOTTOM.client).map(t => {
+  $('#bottomNav').innerHTML = (BOTTOM[user.role] || BOTTOM.client).filter(t => t === 'more' || all.some(x => x[0] === t)).map(t => {
     const [, long, icon] = all.find(x => x[0] === t) || [t, 'More', 'more'], label = t === 'news' ? 'News' : long;
     return `<button type="button" data-tab="${t}">${ic(icon, 23)}<span>${label}</span>${badge(t)}</button>`;
   }).join('');
@@ -63,6 +64,7 @@ function goTab(tab, push = true) {
 }
 
 async function loadDashTab(tab) {
+  if (tab !== 'join' && !canOpen(tab)) tab = homeTab();
   if (tab !== 'messages' || currentTab !== 'messages') stopMsgPoll();
   if (currentTab === 'settings') applyTheme(config); // drop colours that were tried but not saved
   currentTab = tab;
@@ -72,13 +74,13 @@ async function loadDashTab(tab) {
   const pages = {
     overview: renderOverview, bookings: renderAdminBookings, clients: renderClients, services: renderAdminServices, staff: renderStaff, reviews: renderAdminReviews,
     settings: renderSettings, messages: renderMessages, profile: renderProfile, home: renderClientHome, book: renderBook, mybookings: renderMyBookings,
-    review: renderClientReview, offers: renderAdminPosts, news: renderNews, queue: renderQueue, work: renderWork, orders: renderOrders, shop: renderShop, money: renderMoney, join: renderJoin, gallery: user.role === 'admin' ? renderAdminGallery : renderClientGallery
+    review: renderClientReview, offers: renderAdminPosts, news: renderNews, queue: renderQueue, work: renderWork, orders: renderOrders, shop: renderShop, money: renderMoney, join: renderJoin, gallery: can('pictures') ? renderAdminGallery : renderClientGallery
   };
   markTab(tab);
   host.className = 'page page-' + tab + (['gallery', 'reviews', 'review', 'offers', 'news'].includes(tab) ? ' z-special' : '');
   wrap.classList.toggle('flush', tab === 'messages');
   $('#dashHead').classList.toggle('hidden', ['overview', 'home', 'messages', 'work'].includes(tab));
-  $('#dashTitle').textContent = tab === 'money' && user.role !== 'admin' ? 'Payments' : TITLES[tab] || '';
+  $('#dashTitle').textContent = tab === 'money' && !can('money') && !can('expenses') ? 'Payments' : TITLES[tab] || '';
   $('#dashTools').innerHTML = '';
   host.innerHTML = '<div class="loading">Loading</div>';
   wrap.replaceChildren(host);
@@ -261,7 +263,7 @@ async function renderAdminBookings(host) {
   // A worker with a client at that time can't be chosen
   const busyFor = (w, b) => { const [a, z] = span(b); return rows.some(x => x.id !== b.id && live(x) && x.worker_id === w.id && d(x) === d(b) && span(x)[0] < z && a < span(x)[1]) || (d(b) === t && w.spans.some(([m, n]) => m < z && a < n && !(b.worker_id === w.id))); };
   // Who does the work: a small list on every booking that is still open
-  const whoPick = b => !live(b) ? (b.worker_name ? `<span>With ${esc(b.worker_name)}</span>` : '') : b.queue_state === 'serving' ? `<span>With ${esc(b.worker_name || 'a worker')} now</span>` : !team.length ? '' : `<label class="give"><span>${b.worker_asked ? 'Asked for' : 'Worker'}</span><select data-give="${esc(b.id)}"><option value="">No one yet</option>${team.map(w => `<option value="${esc(w.id)}" ${w.id === b.worker_id ? 'selected' : ''} ${w.id !== b.worker_id && busyFor(w, b) ? 'disabled' : ''}>${esc(w.name)}${w.id !== b.worker_id && busyFor(w, b) ? ', busy then' : ''}</option>`).join('')}${b.worker_id && !team.some(w => w.id === b.worker_id) ? `<option value="${esc(b.worker_id)}" selected>${esc(b.worker_name || 'Old worker')}</option>` : ''}</select></label>`;
+  const whoPick = b => !live(b) ? (b.worker_name ? `<span>With ${esc(b.worker_name)}</span>` : '') : b.queue_state === 'serving' ? `<span>With ${esc(b.worker_name || 'a worker')} now</span>` : !team.length ? '' : !can('assign') ? (b.worker_name ? `<span>With ${esc(b.worker_name)}</span>` : '') : `<label class="give"><span>${b.worker_asked ? 'Asked for' : 'Worker'}</span><select data-give="${esc(b.id)}"><option value="">No one yet</option>${team.map(w => `<option value="${esc(w.id)}" ${w.id === b.worker_id ? 'selected' : ''} ${w.id !== b.worker_id && busyFor(w, b) ? 'disabled' : ''}>${esc(w.name)}${w.id !== b.worker_id && busyFor(w, b) ? ', busy then' : ''}</option>`).join('')}${b.worker_id && !team.some(w => w.id === b.worker_id) ? `<option value="${esc(b.worker_id)}" selected>${esc(b.worker_name || 'Old worker')}</option>` : ''}</select></label>`;
   if (owner) $('#dashTools').innerHTML = `<a class="btn btn-line" href="/api/admin/bookings/export" download>Download list</a>`;
   host.innerHTML = `
     <div class="tools"><label class="find">${ic('search', 19)}<input id="bkFind" type="search" placeholder="Search a name, phone or service" aria-label="Search bookings"></label></div>
@@ -346,8 +348,8 @@ async function renderClients(host) {
       <div class="bk-main"><strong>${esc(c.full_name || 'No name')}</strong><span>${esc(c.phone || c.email || '')}</span>${c.missed ? `<span class="same">Did not come ${c.missed} time${c.missed > 1 ? 's' : ''}</span>` : ''}</div>
       <div class="cl-num"><strong>${c.visits}</strong><span>visit${c.visits === 1 ? '' : 's'}</span></div>
       <div class="cl-num wide"><strong>${money(c.spent)}</strong><span>${c.last_visit ? 'last on ' + esc(shortDay(c.last_visit).n + ' ' + shortDay(c.last_visit).m) : 'no visit yet'}</span></div>
-      <div class="bk-act"><button type="button" class="btn btn-soft" data-chat="${esc(c.id)}" data-name="${esc(c.full_name || c.phone)}" data-ava="${esc(c.avatar_url || '')}">Chat</button>
-      ${moreMenu(c.full_name, [c.whatsapp && `<a href="${esc(c.whatsapp)}" target="_blank" rel="noopener">WhatsApp</a>`, c.phone && `<a href="tel:${esc(c.phone)}">Call</a>`, `<button type="button" data-reset-code="${esc(c.id)}" data-name="${esc(c.full_name || c.phone || c.email)}">Reset password</button>`])}</div>
+      <div class="bk-act">${user.role === 'admin' ? `<button type="button" class="btn btn-soft" data-chat="${esc(c.id)}" data-name="${esc(c.full_name || c.phone)}" data-ava="${esc(c.avatar_url || '')}">Chat</button>` : ''}
+      ${user.role !== 'admin' && !c.whatsapp ? '' : moreMenu(c.full_name, [c.whatsapp && `<a href="${esc(c.whatsapp)}" target="_blank" rel="noopener">WhatsApp</a>`, c.whatsapp && `<a href="tel:${esc(c.phone)}">Call</a>`, user.role === 'admin' && `<button type="button" data-reset-code="${esc(c.id)}" data-name="${esc(c.full_name || c.phone || c.email)}">Reset password</button>`])}</div>
     </article>`).join('') : `<div class="empty">${rows.length ? 'Nobody matches that search.' : 'No clients yet. Share your app link with them.'}</div>`;
     bindResetCodeButtons(host);
   };
@@ -514,7 +516,7 @@ async function offDays(box) {
     try { await api('/api/admin/closed-dates/' + b.dataset.open, { method: 'DELETE' }); toast('Open again on that day'); offDays(box); } catch (e) { toast(e.message); }
   }));
 }
-async function renderSettings(host) {
+async function renderBusiness(host) {
   const s = await api('/api/admin/settings');
   const draft = { name: s.salon_name, businessType: s.business_type, tagline: s.tagline, themeClient: s.theme_client || 'emerald', themeDash: s.theme_dash || 'navy', themeSpecial: s.theme_special || 'plum', logoUrl: config.logoUrl };
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'], closed = String(s.closed_days || '').split(',');
@@ -612,7 +614,7 @@ async function renderSettings(host) {
 }
 // ================= CLIENT =================
 async function renderClientHome(host) {
-  const [mine, reviewable, posts, list] = await Promise.all([api('/api/my/bookings'), api('/api/my/reviewable'), api('/api/posts'), api('/api/services')]);
+  const [mine, reviewable, posts, list] = await Promise.all([api('/api/my/bookings'), off('reviews') ? [] : api('/api/my/reviewable'), off('news') ? [] : api('/api/posts'), api('/api/services')]);
   services = list;
   const lead = posts.find(p => p.kind === 'offer') || posts.find(p => !p.seen);
   const t = todayLocal();
@@ -636,7 +638,7 @@ async function renderClientHome(host) {
   queueCard($('#queueSlot')).catch(() => {});
   alertCard(host.querySelector('.alert-slot'), 'Know when we confirm your booking, and get a reminder before you come.');
   host.querySelector('.cats').addEventListener('click', e => { const b = e.target.closest('[data-cat]'); if (b) { bookCat = b.dataset.cat; goTab('book'); } });
-  api('/api/gallery').then(g => {
+  if (!off('gallery')) api('/api/gallery').then(g => {
     const pics = g.filter(x => x.media_type !== 'video').slice(0, 6), box = $('#homeWork');
     if (!pics.length || !box) return;
     box.classList.remove('hidden');
@@ -762,7 +764,7 @@ function bookSheet(s, move = null) {
   });
   label();
   load();
-  if (!move && user.role !== 'admin') loadWays().then(() => {
+  if (!move && user.role !== 'admin' && !off('payapp')) loadWays().then(() => {
     const dep = depositOf(priceNow(s)), el = $('#boPay');
     if (!el || !dep || !phoneWays().length) return;
     el.innerHTML = `<fieldset><legend>How will you pay?</legend><div class="checks"><label><input type="radio" name="payhow" value="salon" checked><span>At the salon</span></label><label><input type="radio" name="payhow" value="now"><span>Deposit of ${money(dep)} now, by M-Pesa</span></label></div></fieldset>`;
