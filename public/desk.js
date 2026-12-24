@@ -31,15 +31,18 @@ async function renderQueue(host) {
   const withWho = b => b.worker_name ? `, ${b.worker_asked ? 'asked for' : 'with'} ${esc(b.worker_name)}` : '';
   const step = (s, label, cls = 'btn-main') => `<button type="button" class="btn ${cls}" data-step="${s}">${label}</button>`;
   const item = (s, label, bad) => `<button type="button" ${bad ? 'class="bad"' : ''} data-step="${s}">${label}</button>`;
+  const step2 = (s, label) => item(s, label);
+  // While somebody is being served the button is the payment. Only a paid service can be finished.
+  const due = b => b.price > b.paid ? (b.sent ? '<button type="button" class="btn btn-main" data-goto="money">Check payment</button>' : '<button type="button" class="btn btn-main" data-topay>Confirm payment</button>') : step('finish', 'Finished');
   const contact = b => [b.phone && `<a href="tel:${esc(b.phone)}">Call</a>`];
   const draw = () => {
     const part = (title, list, empty, row) => `<section class="card rows"><h2>${title} <b class="count">${list.length}</b></h2>${list.map(row).join('') || `<p class="quiet">${empty}</p>`}</section>`;
     host.innerHTML = `<div class="two queue"><div class="stack">
-      ${part('Waiting', q.waiting, 'Nobody is waiting.', (b, i) => line(b, i + 1, step('serve', 'Serve now') + moreMenu(b.customer_name, [i > 0 && item('up', 'Move up'), i < q.waiting.length - 1 && item('down', 'Move down'), ...contact(b), !b.walk_in && item('back', 'Not here yet'), item('left', 'Left without service', true)]), `${kind(b)}${withWho(b)}. Waiting ${agoText(b.arrived_at)}`))}
-      ${part('Being served', q.serving, 'Nobody is being served now.', b => line(b, '', step('finish', 'Finished') + moreMenu(b.customer_name, [item('back', 'Back to waiting'), ...contact(b)]), `${b.worker_name ? `With ${esc(b.worker_name)}` : 'No worker chosen'}. Started ${agoText(b.served_at)} ago`.replace('just now ago', 'just now')))}
-      ${part('Booked today, not here yet', q.expected, 'No more bookings today.', b => line(b, '', step('arrive', 'Arrived', 'btn-soft') + moreMenu(b.customer_name, [...contact(b), hhmm(b.appointment_time) <= clockNow(q.mins) && item('missed', 'Did not come', true)]), `${b.status === 'Requested' ? 'Not confirmed yet' : 'Confirmed'}${withWho(b)}`))}
-      ${part('Finished today', q.done, 'Nobody yet.', b => line(b, '', b.price > b.paid ? '<button type="button" class="btn btn-main" data-topay>Take payment</button>' : '', `${b.worker_name ? `By ${esc(b.worker_name)}, f` : 'F'}inished at ${clockTime(b.finished_at)}. ${b.price > b.paid ? `Left to pay: ${money(b.price - b.paid)}` : 'Paid'}`))}
-    </div><section class="card"><h2>Workers</h2>${q.team.length ? q.team.map(w => `<div class="duty">${avatarHtml(w.name, w.avatarUrl, 40)}<span class="bk-main"><strong>${esc(w.name)}</strong><span>${w.with.length ? `Serving ${esc(w.with.join(', '))}` : w.onDuty ? 'At work, free' : 'Not at work'}</span></span><button type="button" class="switch" role="switch" aria-checked="${w.onDuty}" aria-label="${esc(w.name)} is at work" data-duty="${esc(w.id)}"><i></i></button></div>`).join('') : `<p class="quiet">No workers yet.${user.role === 'admin' ? ' Add them under Staff.' : ''}</p>`}</section></div>`;
+      ${q.asks.length ? part('Bookings to confirm', q.asks, '', b => line(b, '', step('yes', 'Confirm') + moreMenu(b.customer_name, [step2('arrive', 'Confirm, already here'), ...contact(b), item('no', 'Cancel booking', true)]), `For today${withWho(b)}`)) : ''}
+      ${part('Being served', q.serving, 'Nobody is being served now.', b => line(b, '', due(b) + moreMenu(b.customer_name, [item('back', 'Back to waiting'), ...contact(b)]), `${b.worker_name ? `With ${esc(b.worker_name)}` : 'No worker chosen'}. ${b.work_done_at ? 'Work done' : `Started ${agoText(b.served_at)} ago`.replace('just now ago', 'just now')}. ${b.price > b.paid ? `<b class="same">${b.sent ? 'Payment sent, please check it' : 'Payment not confirmed'}: ${money(b.sent || b.price - b.paid)}</b>` : 'Paid'}`))}
+      ${part('In the queue', q.waiting, 'Nobody is in the queue.', (b, i) => line(b, b.no, (b.here ? step('serve', 'Serve now') : step('arrive', 'Arrived', 'btn-soft')) + moreMenu(b.customer_name, [!b.here && item('serve', 'Serve now'), i > 0 && item('up', 'Move up'), i < q.waiting.length - 1 && item('down', 'Move down'), ...contact(b), b.here && !b.walk_in && item('back', 'Not here yet'), b.here && item('left', 'Left without service', true), !b.here && hhmm(b.appointment_time) <= clockNow(q.mins) && item('missed', 'Did not come', true)]), `${kind(b)}${b.worker_name ? withWho(b) : ', no worker yet'}. ${b.here ? `Here, waiting ${agoText(b.arrived_at)}` : 'Not here yet'}`))}
+      ${part('Finished today', q.done, 'Nobody yet.', b => line(b, '', b.price > b.paid ? '<button type="button" class="btn btn-main" data-topay>Confirm payment</button>' : '', `${b.worker_name ? `By ${esc(b.worker_name)}, f` : 'F'}inished at ${clockTime(b.finished_at)}. ${b.price > b.paid ? `Left to pay: ${money(b.price - b.paid)}` : 'Paid'}`))}
+          ${q.coming.length ? `<section class="card rows"><h2>Queue for the next days <b class="count">${q.coming.length}</b></h2>${q.coming.slice(0, 40).map(b => line(b, b.no, '', `${dayWord(b.appointment_date)} at ${hhmm(b.appointment_time)}${b.worker_name ? withWho(b) : ', no worker yet'}`)).join('')}</section>` : ''}</div><section class="card"><h2>Workers</h2>${q.team.length ? q.team.map(w => `<div class="duty">${avatarHtml(w.name, w.avatarUrl, 40)}<span class="bk-main"><strong>${esc(w.name)}</strong><span>${w.with.length ? `Serving ${esc(w.with.join(', '))}` : w.onDuty ? 'At work, free' : 'Not at work'}</span></span><button type="button" class="switch" role="switch" aria-checked="${w.onDuty}" aria-label="${esc(w.name)} is at work" data-duty="${esc(w.id)}"><i></i></button></div>`).join('') : `<p class="quiet">No workers yet.${user.role === 'admin' ? ' Add them under Staff.' : ''}</p>`}</section></div>`;
   };
   const load = async () => {
     const d = await api('/api/desk/queue'), s = JSON.stringify({ ...d, mins: Math.floor(d.mins / 2) });
@@ -62,17 +65,18 @@ async function renderQueue(host) {
   };
   const go = async (b, s, more = {}) => {
     try {
-      if (s === 'missed') await api(`/api/admin/bookings/${encodeURIComponent(b.id)}`, { method: 'PATCH', body: JSON.stringify({ status: 'Missed' }) });
+      const state = { missed: 'Missed', yes: 'Confirmed', no: 'Cancelled' }[s];
+      if (state) await api(`/api/admin/bookings/${encodeURIComponent(b.id)}`, { method: 'PATCH', body: JSON.stringify({ status: state }) });
       else await api(`/api/desk/queue/${encodeURIComponent(b.id)}`, { method: 'PATCH', body: JSON.stringify({ step: s, ...more }) });
       const n = firstName(b.customer_name);
-      toast({ serve: `${n} is being served`, arrive: `${n} is in the queue`, finish: `${n} is finished`, left: `${n} was taken out of the queue`, missed: `${n} did not come` }[s] || 'Changed');
+      toast({ yes: `Confirmed. ${n} is in the queue.`, no: 'Booking cancelled', serve: `${n} is being served`, arrive: `${n} is in the queue`, finish: `${n} is finished`, left: `${n} was taken out of the queue`, missed: `${n} did not come` }[s] || 'Changed');
     } catch (e) { toast(e.message); }
+    checkUnread();
     await load().catch(() => {});
-    if (s === 'finish' && b.price > b.paid) { const n = q.done.find(x => x.id === b.id); if (n) paySheet(n, load); }
   };
   host.addEventListener('click', async e => {
     const tp = e.target.closest('[data-topay]');
-    if (tp) return paySheet(q.done.find(x => x.id === tp.closest('[data-id]').dataset.id), load);
+    if (tp) return paySheet([...q.serving, ...q.done].find(x => x.id === tp.closest('[data-id]').dataset.id), load);
     const st = e.target.closest('[data-step]'), du = e.target.closest('[data-duty]');
     if (du) {
       const w = q.team.find(x => x.id === du.dataset.duty);
@@ -81,9 +85,10 @@ async function renderQueue(host) {
       return load();
     }
     if (!st) return;
-    const id = st.closest('[data-id]').dataset.id, b = [...q.waiting, ...q.serving, ...q.expected].find(x => x.id === id), s = st.dataset.step;
+    const id = st.closest('[data-id]').dataset.id, b = [...q.asks, ...q.waiting, ...q.serving].find(x => x.id === id), s = st.dataset.step;
     if (s === 'serve' && q.team.length) return whoSheet(b);
     if (s === 'left' && !confirm(`Take ${b.customer_name} out of the queue?`)) return;
+    if (s === 'no' && !confirm(`Cancel the booking of ${b.customer_name}?`)) return;
     if (s === 'missed' && !confirm(`Mark that ${b.customer_name} did not come?`)) return;
     st.disabled = true;
     go(b, s);
@@ -126,16 +131,16 @@ async function renderWork(host) {
     if (s === sig || !host.isConnected) return;
     sig = s;
     const part = (title, list) => list.length ? `<section class="card"><h2>${title}</h2><ol class="day-list">${list.join('')}</ol></section>` : '';
-    const now = part('With you now', w.serving.map(b => row(b, `<button type="button" class="btn btn-main" data-step="finish" data-id="${esc(b.id)}">Finished</button>`, `Started ${agoText(b.served_at)} ago`.replace('just now ago', 'just now'))))
-      + part('Waiting for you', w.waiting.map(b => row(b, `<button type="button" class="btn btn-main" data-step="serve" data-id="${esc(b.id)}">Start</button>`, `Waiting ${agoText(b.arrived_at)}`)))
-      + part('Coming today', w.expected.map(b => row(b, '', 'Not here yet')))
+    const now = part('With you now', w.serving.map(b => row(b, b.work_done_at ? '' : `<button type="button" class="btn btn-main" data-step="finish" data-id="${esc(b.id)}">Finished</button>`, b.work_done_at ? 'You are done. The desk is confirming the payment.' : `Started ${agoText(b.served_at)} ago`.replace('just now ago', 'just now') + (b.paid ? '. Paid' : ''))))
+      + part('Your next clients', w.waiting.map(b => row(b, `<button type="button" class="btn ${b.here ? 'btn-main' : 'btn-soft'}" data-step="serve" data-id="${esc(b.id)}">Start</button>`, `Number ${b.no}. ${b.here ? `Here, waiting ${agoText(b.arrived_at)}` : 'Not here yet'}`)))
       + part('Coming up', w.next.map(b => row(b, '', dayWord(b.appointment_date))))
       + part('Finished today', w.done.map(b => row(b, '', 'Done')));
     host.innerHTML = `<header class="hello"><div><h1>${greeting()}${user.fullName ? ', ' + esc(firstName(user.fullName)) : ''}</h1><p>${w.onDuty ? 'You are at work' : 'You are not at work'}</p></div></header>
       <button type="button" class="btn big ${w.onDuty ? 'btn-line' : 'btn-main'}" data-on="${!w.onDuty}">${w.onDuty ? 'I have left' : 'I am here'}</button>
-      <div class="alert-slot"></div>${now || '<div class="empty">No work given to you yet. It shows here when the salon gives you a client.</div>'}<div id="earnSlot"></div>`;
+      <div class="alert-slot"></div>${now || '<div class="empty">You have no client yet. Open Bookings and take the first one.</div>'}<button type="button" class="btn btn-soft big" data-goto="orders">Open Bookings <b class="badge hidden" data-badge="orders"></b></button><div id="earnSlot"></div>`;
     earnCard(host.querySelector('#earnSlot')).catch(() => {});
     alertCard(host.querySelector('.alert-slot'), 'Know when a client is waiting for you, even when the app is closed.');
+    checkUnread();
   };
   await load();
   keepFresh(host, 6000, load);
@@ -145,7 +150,50 @@ async function renderWork(host) {
     (on || st).disabled = true;
     try {
       if (on) { await api('/api/my/duty', { method: 'PATCH', body: JSON.stringify({ on: on.dataset.on === 'true' }) }); toast(on.dataset.on === 'true' ? 'Welcome. You are at work.' : 'You are not at work now.'); }
-      else await api(`/api/my/work/${encodeURIComponent(st.dataset.id)}`, { method: 'PATCH', body: JSON.stringify({ step: st.dataset.step }) });
+      else {
+        const o = await api(`/api/my/work/${encodeURIComponent(st.dataset.id)}`, { method: 'PATCH', body: JSON.stringify({ step: st.dataset.step }) });
+        if (st.dataset.step === 'finish') toast(o.waitingPay ? 'Well done. The desk will confirm the payment.' : 'Well done. This client is finished.');
+      }
+    } catch (err) { toast(err.message); }
+    sig = ''; load().catch(() => {});
+  });
+}
+
+// ================= BOOKINGS A WORKER CAN TAKE =================
+async function renderOrders(host) {
+  let sig = '';
+  const fresh = new Set(); // stays marked as new until the page is left
+  const load = async () => {
+    const o = await api('/api/my/orders'), all = [...o.free, ...o.mine, ...o.coming];
+    if (!host.isConnected) return;
+    const news = all.filter(b => b.isNew).map(b => b.id);
+    news.forEach(id => fresh.add(id));
+    // Looking at this page is what clears the number
+    if (news.length && !document.hidden) api('/api/my/orders/seen', { method: 'POST', body: JSON.stringify({ ids: news }) }).then(checkUnread).catch(() => {});
+    const s = JSON.stringify([o.onDuty, o.busy, o.take, all.map(b => ({ ...b, isNew: 0 }))]) + Math.floor(Date.now() / 60000);
+    if (s === sig) return;
+    sig = s;
+    const row = (b, act, day) => `<article class="bk q ${b.id === o.take ? 'take' : ''}" data-id="${esc(b.id)}"><div class="date"><strong>${b.no}</strong></div>
+      <div class="bk-main"><strong>${esc(b.customer_name)}${fresh.has(b.id) ? ' <span class="pill new">New</span>' : ''}</strong><span>${esc(b.service_name)}, ${duration(b.duration)}</span><span>${day ? `${dayWord(b.appointment_date)} at ${hhmm(b.appointment_time)}` : `${b.walk_in ? 'Walk-in' : `Booked for ${hhmm(b.appointment_time)}`}. ${b.here ? `Here, waiting ${agoText(b.arrived_at)}` : 'Not here yet'}`}${b.asked && (b.mine || !day) ? '. Asked for you' : ''}</span>${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div><div class="bk-act">${act}</div></article>`;
+    const part = (t, list, empty) => list.length || empty ? `<section class="card rows"><h2>${t} <b class="count">${list.length}</b></h2>${list.join('') || `<p class="quiet">${empty}</p>`}</section>` : '';
+    const say = !o.onDuty ? 'Tap "I am here" to take clients.' : o.busy ? `You are with ${esc(o.busy)}. Finish first, then take the next client.` : o.take ? 'You are free. Take the first client.' : o.free.length ? 'You already have clients at these times.' : 'You are free. A new booking will ring here.';
+    host.innerHTML = `<section class="card take-say"><p>${say}</p>${o.onDuty ? '' : '<button type="button" class="btn btn-main" data-here>I am here</button>'}</section><div class="alert-slot"></div>
+      ${part('Clients to take', o.free.map(b => row(b, b.id === o.take ? '<button type="button" class="btn btn-main" data-take>Take this client</button>' : b.clash ? '<span class="quiet">You are booked then</span>' : '')), 'Nobody needs a worker now.')}
+      ${part('Your clients today', o.mine.map(b => row(b, `<button type="button" class="btn btn-soft" data-goto="work">Open</button>${b.asked ? '' : '<button type="button" class="link" data-free>Give back</button>'}`)))}
+      ${part('Next days', o.coming.map(b => row(b, b.mine ? '<span class="quiet">Yours</span>' : '', true)))}`;
+    alertCard(host.querySelector('.alert-slot'), 'Your phone rings for new bookings, even when the app is closed.');
+  };
+  await load();
+  keepFresh(host, 5000, load);
+  host.addEventListener('click', async e => {
+    const id = e.target.closest('[data-id]')?.dataset.id, here = e.target.closest('[data-here]'), take = e.target.closest('[data-take]'), free = e.target.closest('[data-free]'), b = here || take || free;
+    if (!b || (free && !confirm('Give this client back to the other workers?'))) return;
+    b.disabled = true;
+    try {
+      if (here) await api('/api/my/duty', { method: 'PATCH', body: JSON.stringify({ on: true }) });
+      else await api(`/api/my/orders/${encodeURIComponent(id)}/${take ? 'take' : 'release'}`, { method: 'POST' });
+      toast(here ? 'Welcome. You are at work.' : take ? 'This client is yours. Tap Start under My work when you begin.' : 'Given back');
+      if (take) return goTab('work');
     } catch (err) { toast(err.message); }
     sig = ''; load().catch(() => {});
   });
@@ -169,11 +217,11 @@ async function queueCard(slot) {
     const q = await api('/api/my/queue'), s = JSON.stringify(q);
     if (s === sig || !slot.isConnected) return;
     const was = sig; sig = s;
-    slot.innerHTML = !q ? '' : `<section class="hero-card in-queue"><div class="row"><span>${esc(q.service)}${q.worker ? ` with ${esc(q.worker)}` : ''}</span><b>In the queue</b></div>
-      <h2>${q.state === 'serving' ? 'It is your turn' : q.before === 0 ? 'You are next' : `${q.before} ${q.before === 1 ? 'person' : 'people'} before you`}</h2>
-      <p>${q.state === 'serving' ? 'Please come in.' : q.early ? `You came early. Your time is ${q.early}, and you go first then.` : 'Please stay close. We will call you.'}</p>
+    slot.innerHTML = !q ? '' : `<section class="hero-card in-queue"><div class="row"><span>${esc(q.service)}${q.worker ? ` with ${esc(q.worker)}` : ''}</span><b>${q.state === 'serving' ? 'Now' : 'In the queue'}</b></div>
+      <h2>${q.state === 'serving' ? 'It is your turn' : !q.today ? `Number ${q.no} for ${dayWord(q.day).replace(/^(Today|Tomorrow)$/, x => x.toLowerCase())}` : q.before === 0 ? 'You are next' : `${q.before} ${q.before === 1 ? 'person' : 'people'} before you`}</h2>
+      <p>${q.state === 'serving' ? 'Please come in.' : !q.today ? `Your time is ${q.time}. Your place can change when others book.` : q.state === 'booked' ? `You are number ${q.no} in the queue today. Your time is ${q.time}. Please tell the desk when you arrive.` : q.early ? `You came early. Your time is ${q.early}, and you go first then.` : 'Please stay close. We will call you.'}</p>
       ${q.state === 'waiting' ? '<div class="row"><button type="button" class="btn btn-ghost" data-leave>Leave the queue</button></div>' : ''}</section>`;
-    if (was && q && (q.state === 'serving' || q.before === 0)) Sound.received();
+    if (was && q && q.today && (q.state === 'serving' || q.before === 0)) Sound.received();
   };
   await load();
   keepFresh(slot, 7000, load);
@@ -301,5 +349,5 @@ const canOpen = tab => (NAV[user.role] || NAV.client).some(g => g[1].some(x => x
 if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => {
   if (!user) return;
   if (e.data?.open !== undefined) { if (canOpen(e.data.open)) goTab(e.data.open); }
-  if (e.data?.note) { if (e.data.note.tab !== 'messages') { Sound.received(); toast(`${e.data.note.title}. ${e.data.note.body}`); } checkUnread(); }
+  if (e.data?.note) { if (e.data.note.tab !== 'messages') { ['orders', 'queue', 'bookings', 'work'].includes(e.data.note.tab) ? Sound.order() : Sound.received(); toast(`${e.data.note.title}. ${e.data.note.body}`); } checkUnread(); }
 });

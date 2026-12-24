@@ -14,8 +14,8 @@ const NAV = {
     ['', [['news', 'Offers and news', 'tag'], ['gallery', 'Our work', 'image'], ['review', 'Reviews', 'star'], ['profile', 'Profile', 'person']]]
   ],
   staff: [
-    ['', [['work', 'My work', 'calendar'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]],
-    ['For yourself', [['book', 'Book a service', 'plus'], ['mybookings', 'My bookings', 'check']]]
+    ['', [['work', 'My work', 'check'], ['orders', 'Bookings', 'calendar'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]],
+    ['For yourself', [['book', 'Book a service', 'plus'], ['mybookings', 'My own bookings', 'calendar']]]
   ],
   reception: [
     ['', [['queue', 'Queue', 'queue'], ['bookings', 'Bookings', 'calendar'], ['money', 'Payments', 'coins'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]]
@@ -25,15 +25,15 @@ const BOTTOM = {
   admin: ['overview', 'bookings', 'queue', 'messages', 'more'],
   reception: ['queue', 'bookings', 'money', 'messages', 'more'],
   client: ['home', 'book', 'mybookings', 'messages', 'profile'],
-  staff: ['work', 'messages', 'news', 'profile', 'more']
+  staff: ['work', 'orders', 'messages', 'profile', 'more']
 };
 const TITLES = {
-  money: 'Money', queue: 'Queue today', work: 'My work', join: 'Join the queue', bookings: 'Bookings', clients: 'Clients', messages: 'Messages', services: 'Services', staff: 'Staff', gallery: 'Gallery', reviews: 'Reviews',
+  money: 'Money', queue: 'Queue today', work: 'My work', orders: 'Bookings', join: 'Join the queue', bookings: 'Bookings', clients: 'Clients', messages: 'Messages', services: 'Services', staff: 'Staff', gallery: 'Gallery', reviews: 'Reviews',
   settings: 'Settings', profile: 'My profile', book: 'Book a service', mybookings: 'My bookings', review: 'Reviews', offers: 'Offers and news', news: 'Offers and news'
 };
 let currentTab = '';
 let tabRun = 0;
-const badge = tab => ['messages', 'bookings', 'news', 'money'].includes(tab) ? `<b class="badge hidden" data-badge="${tab}"></b>` : '';
+const badge = tab => ['messages', 'bookings', 'orders', 'news', 'money'].includes(tab) ? `<b class="badge hidden" data-badge="${tab}"></b>` : '';
 
 function renderDashTabs() {
   const groups = NAV[user.role] || NAV.client;
@@ -70,7 +70,7 @@ async function loadDashTab(tab) {
   const pages = {
     overview: renderOverview, bookings: renderAdminBookings, clients: renderClients, services: renderAdminServices, staff: renderStaff, reviews: renderAdminReviews,
     settings: renderSettings, messages: renderMessages, profile: renderProfile, home: renderClientHome, book: renderBook, mybookings: renderMyBookings,
-    review: renderClientReview, offers: renderAdminPosts, news: renderNews, queue: renderQueue, work: renderWork, money: renderMoney, join: renderJoin, gallery: user.role === 'admin' ? renderAdminGallery : renderClientGallery
+    review: renderClientReview, offers: renderAdminPosts, news: renderNews, queue: renderQueue, work: renderWork, orders: renderOrders, money: renderMoney, join: renderJoin, gallery: user.role === 'admin' ? renderAdminGallery : renderClientGallery
   };
   markTab(tab);
   host.className = 'page page-' + tab + (['gallery', 'reviews', 'review', 'offers', 'news'].includes(tab) ? ' z-special' : '');
@@ -275,19 +275,19 @@ async function renderAdminBookings(host) {
     $$('#bkChips button').forEach(b => b.setAttribute('aria-pressed', !q && b.dataset.f === bookingFilter));
     $('#bkList').innerHTML = list.length ? list.map(b => {
       const s = shortDay(b.appointment_date);
-      const main = b.status === 'Requested' ? ['Confirmed', 'Confirm'] : b.status === 'Confirmed' && passed(b) ? ['Completed', 'Complete'] : null, topay = b.price > b.paid && (live(b) || (b.status === 'Completed' && b.counted));
+      const topay = b.price > b.paid && (live(b) || (b.status === 'Completed' && b.counted)), main = b.status === 'Requested' ? ['Confirmed', 'Confirm'] : b.status === 'Confirmed' && passed(b) && !topay && !b.queue_state ? ['Completed', 'Complete'] : null, payNow = topay && !main && (b.status === 'Completed' || passed(b));
       return `<article class="bk">
         <div class="date"><span>${s.m}</span><strong>${s.n}</strong></div>
         <div class="bk-main"><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${priceText(b.price)}${b.full_price != null ? ` (offer, normally ${priceText(b.full_price)})` : ''}${b.paid ? `. Paid ${money(b.paid)}` : ''}</span><span>${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}${b.phone ? `, ${esc(b.phone)}` : ''}${b.walk_in ? ', walk-in' : ''}</span>${b.missed_before && live(b) ? `<span class="same">Did not come ${b.missed_before} time${b.missed_before > 1 ? 's' : ''} before</span>` : ''}${b.outside_hours && live(b) ? '<span class="same">Outside your opening hours</span>' : ''}${together(b)}${whoPick(b)}${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div>
         ${pill(b.status)}
         <div class="bk-act">${main ? `<button type="button" class="btn btn-main" data-set="${main[0]}" data-id="${esc(b.id)}">${main[1]}</button>` : ''}
-        ${!main && topay && b.status === 'Completed' ? `<button type="button" class="btn btn-main" data-topay="${esc(b.id)}">Take payment</button>` : ''}${moreMenu(b.customer_name, [
-          topay && (main || live(b)) && `<button type="button" data-topay="${esc(b.id)}">Take payment</button>`,
+        ${payNow ? `<button type="button" class="btn btn-main" data-topay="${esc(b.id)}">Confirm payment</button>` : ''}${moreMenu(b.customer_name, [
+          topay && !payNow && `<button type="button" data-topay="${esc(b.id)}">Confirm payment</button>`,
           b.phone && `<a href="${esc(b.client_whatsapp)}" target="_blank" rel="noopener">WhatsApp</a>`,
           b.phone && `<a href="tel:${esc(b.phone)}">Call</a>`,
           live(b) && !b.queue_state && `<button type="button" data-move="${esc(b.id)}">Change the time</button>`,
           b.status === 'Confirmed' && !b.queue_state && passed(b) && `<button type="button" data-set="Missed" data-id="${esc(b.id)}">Did not come</button>`,
-          b.status === 'Missed' && `<button type="button" data-set="Completed" data-id="${esc(b.id)}">They did come</button>`,
+          b.status === 'Missed' && `<button type="button" data-set="Confirmed" data-id="${esc(b.id)}">They did come</button>`,
           owner && b.user_id && `<button type="button" data-chat="${esc(b.user_id)}" data-name="${esc(b.customer_name)}">Chat in the app</button>`,
           live(b) && `<button type="button" data-set="Cancelled" data-id="${esc(b.id)}">Cancel booking</button>`,
           owner && `<button type="button" class="bad" data-del="${esc(b.id)}">Delete for ever</button>`
@@ -322,7 +322,6 @@ async function renderAdminBookings(host) {
     try {
       if (set) await setBooking(set.dataset.id, set.dataset.set);
       if (del) { await api(`/api/admin/bookings/${encodeURIComponent(del.dataset.del)}`, { method: 'DELETE' }); toast('Booking deleted'); }
-      if (set?.dataset.set === 'Completed') { const b = rows.find(x => x.id === set.dataset.id); await loadDashTab('bookings'); if (b.price > b.paid) paySheet(b, () => loadDashTab('bookings')); return; }
       loadDashTab('bookings');
     } catch (err) { (set || del).disabled = false; toast(err.message); }
   });

@@ -19,8 +19,8 @@ const Sound = {
     if (!this.off) { this.wake(); this.received(); }
     return this.off;
   },
-  note(freq, at, length, volume, bend = 1) {
-    if (this.off || !this.ctx || this.ctx.state !== 'running') return;
+  note(freq, at, length, volume, bend = 1, always = false) {
+    if ((this.off && !always) || !this.ctx || this.ctx.state !== 'running') return;
     const t = this.ctx.currentTime + at;
     const o = this.ctx.createOscillator(), g = this.ctx.createGain();
     o.type = 'sine';
@@ -32,6 +32,13 @@ const Sound = {
     o.connect(g).connect(this.ctx.destination);
     o.start(t);
     o.stop(t + length + 0.02);
+  },
+  // New work: a loud, sweet bell, played twice. It also rings when the chat sounds are off.
+  order() {
+    [0, .95].forEach(s => [[1047, 0], [1319, .13], [1568, .26], [2093, .4]].forEach(([f, t], i) => {
+      this.note(f, s + t, i === 3 ? .8 : .45, .3, 1, true);
+      this.note(f * 2, s + t, .25, .07, 1, true);
+    }));
   },
   received() { this.note(784, 0, .32, .09); this.note(1175, .11, .5, .08); this.note(1568, .2, .55, .035); },
   sent() { this.note(520, 0, .11, .07, 1.7); },
@@ -49,18 +56,42 @@ function updateMsgBadge(count) {
   });
 }
 let unreadSeen = null, pendingSeen = null, topaySeen = null;
+let ordersSeen = null, ringAt = 0, rings = 0;
+// The number on the app icon and in the browser tab, like a chat app
+function appCount(n) {
+  document.title = (n ? `(${n}) ` : '') + document.title.replace(/^\(\d+\) /, '');
+  try { (n ? navigator.setAppBadge?.(n) : navigator.clearAppBadge?.())?.catch(() => {}); } catch {}
+}
 async function checkUnread() {
-  if (!user) { unreadSeen = pendingSeen = topaySeen = null; return; }
+  if (!user) { unreadSeen = pendingSeen = topaySeen = ordersSeen = null; appCount(0); return; }
   try {
-    const { count, news = 0, pending = 0, topay = 0 } = await api('/api/messages/unread-count');
+    const { count, news = 0, pending = 0, topay = 0, orders = 0, total = 0, role } = await api('/api/messages/unread-count');
+    if (!user) return;
+    // The owner gave this person another position: show the right pages at once
+    if (role && role !== user.role) {
+      user.role = role;
+      unreadSeen = pendingSeen = topaySeen = ordersSeen = null;
+      closeSheet();
+      openDash();
+      Sound.order();
+      return toast(role === 'client' ? 'Your position changed. Please read your messages.' : `You are now ${{ staff: 'a worker', reception: 'the receptionist', admin: 'an owner' }[role]}. Please read your messages.`);
+    }
+    appCount(total);
+    $$('[data-badge=orders]').forEach(b => { b.textContent = orders; b.classList.toggle('hidden', !orders); });
+    if (user.role === 'staff') {
+      // Rings for new work, and again every minute (three times) while nobody looks
+      if (ordersSeen !== null && orders > ordersSeen) { Sound.order(); ringAt = Date.now(); rings = 0; toast(orders === 1 ? 'A new booking for you to see' : `${orders} new bookings to see`); }
+      else if (orders && ordersSeen && currentTab !== 'orders' && rings < 3 && Date.now() - ringAt > 60000) { Sound.order(); ringAt = Date.now(); rings++; }
+      ordersSeen = orders;
+    }
     updateMsgBadge(count);
     $$('[data-badge=news]').forEach(b => { b.textContent = news; b.classList.toggle('hidden', !news); });
     if (isDesk()) {
       $$('[data-badge=bookings]').forEach(b => { b.textContent = pending; b.classList.toggle('hidden', !pending); });
       $$('[data-badge=money], [data-badge=topay]').forEach(b => { b.textContent = topay; b.classList.toggle('hidden', !topay); });
-      if (topaySeen !== null && topay > topaySeen) { Sound.received(); toast('A payment to check'); }
+      if (topaySeen !== null && topay > topaySeen) { Sound.order(); toast('A payment to confirm'); }
       topaySeen = topay;
-      if (pendingSeen !== null && pending > pendingSeen) { Sound.received(); toast('New booking to confirm'); }
+      if (pendingSeen !== null && pending > pendingSeen) { Sound.order(); toast('New booking to confirm'); }
       pendingSeen = pending;
     }
     if (unreadSeen !== null && count > unreadSeen && !chatStop) { Sound.received(); toast('You have a new message'); }

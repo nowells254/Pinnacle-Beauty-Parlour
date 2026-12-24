@@ -280,10 +280,13 @@ function push(ids, note) {
   if (!ids.length) return Promise.resolve(0);
   return (async () => {
     const [subs, name] = await Promise.all([pool.query('SELECT * FROM push_subs WHERE user_id = ANY($1)', [ids]), pool.query("SELECT value FROM salon_settings WHERE key='salon_name'")]);
-    const payload = JSON.stringify({ ...note, from: name.rows[0]?.value || salon.name });
+    // The number on the app icon, for a few people at a time
+    const counts = {}, who = [...new Set(subs.rows.map(x => x.user_id))];
+    if (who.length <= 30) for (const id of who) counts[id] = (await countsFor(id)).total;
+    const payload = id => JSON.stringify({ ...note, count: counts[id], from: name.rows[0]?.value || salon.name });
     let sent = 0;
     for (let i = 0; i < subs.rows.length; i += 20) {
-      await Promise.all(subs.rows.slice(i, i + 20).map(s => webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 12 * 3600, urgency: 'high', timeout: 10000 })
+      await Promise.all(subs.rows.slice(i, i + 20).map(s => webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload(s.user_id), { TTL: 12 * 3600, urgency: 'high', timeout: 10000 })
         .then(() => { sent++; }, e => {
           if ([403, 404, 410].includes(e.statusCode)) return pool.query('DELETE FROM push_subs WHERE endpoint=$1', [s.endpoint]);
           console.warn('Alert not sent:', e.statusCode || e.message);
@@ -292,6 +295,39 @@ function push(ids, note) {
     return sent;
   })().catch(e => { console.warn('Alerts:', e.message); return 0; });
 }
+// Everything that waits for one person: messages, and by role the new bookings or payments
+async function countsFor(id) {
+  const u = (await pool.query('SELECT id, role, staff_categories, staff_services FROM users WHERE id=$1', [id])).rows[0];
+  if (!u) return { total: 0 };
+  const one = async (sql, v = []) => (await pool.query(sql, v)).rows[0].n;
+  const c = { role: u.role, count: await one('SELECT COUNT(*)::int AS n FROM messages WHERE to_user_id=$1 AND read=FALSE', [id]), orders: 0, pending: 0, topay: 0 };
+  if (u.role === 'staff') c.orders = await one(`SELECT COUNT(*)::int AS n FROM bookings b LEFT JOIN services s ON s.id=b.service_id WHERE ${NEW_ORDER}`, [id, salonNow().today, listOf(u.staff_categories), listOf(u.staff_services)]);
+  if (isDesk(u)) {
+    c.pending = await one("SELECT COUNT(*)::int AS n FROM bookings WHERE status='Requested'");
+    c.topay = await books.waitingCount();
+  }
+  c.total = c.count + c.orders + c.pending + c.topay;
+  return c;
+}
+// Confirmed work this worker can take or already has, that they have not looked at. $1 user, $2 today, $3 groups, $4 services
+const NEW_ORDER = `b.status='Confirmed' AND COALESCE(b.queue_state,'') NOT IN ('serving','done')
+  AND (b.appointment_date BETWEEN $2::date AND $2::date + 14 OR (b.queue_state='waiting' AND b.arrived_at > NOW() - INTERVAL '16 hours'))
+  AND (b.worker_id=$1 OR (b.worker_id IS NULL AND (s.category = ANY($3) OR b.service_id = ANY($4))))
+  AND NOT EXISTS (SELECT 1 FROM order_views v WHERE v.booking_id=b.id AND v.user_id=$1)`;
+// Tells the right workers about confirmed work: the one it is for, or everybody who can do it
+async function announce(b, { title = 'New booking', fresh = true, except = null } = {}) {
+  if (b.status !== 'Confirmed') return;
+  if (fresh) await pool.query('DELETE FROM order_views WHERE booking_id=$1', [b.id]);
+  const body = `${b.customer_name}: ${b.service_name}, ${b.walk_in ? 'waiting now' : whenText(b.appointment_date, b.appointment_time)}`, note = { body, tab: 'orders', tag: 'order-' + b.id, loud: true };
+  if (b.worker_id) return push([b.worker_id].filter(x => x !== except), { ...note, title: b.worker_asked ? `${b.customer_name} asked for you` : 'New work for you' });
+  const svc = (await pool.query('SELECT id, category FROM services WHERE id=$1', [b.service_id])).rows[0];
+  if (!svc) return;
+  const all = await workersFor(pool, svc), here = all.filter(w => w.onDuty);
+  // For work today only those at work are called. If nobody is, everybody hears it.
+  const today = String(b.appointment_date).slice(0, 10) <= salonNow().today;
+  push((today && here.length ? here : all).map(w => w.id).filter(x => x !== except), { ...note, title });
+}
+
 // A message in the client's chat, from the salon, plus an alert
 async function tellClient(b, title, text, tab = 'mybookings') {
   if (!b.user_id) return false;
@@ -706,6 +742,13 @@ async function initDb() {
   // Keys the app makes for itself, stored locked with SESSION_SECRET and never sent to a browser
   await pool.query('CREATE TABLE IF NOT EXISTS app_secrets (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
   await books.setup();
+  await pool.query('ALTER TABLE bookings ADD COLUMN IF NOT EXISTS work_done_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS nags INTEGER NOT NULL DEFAULT 0');
+  // Which worker has already looked at which booking. The number on their Bookings tab counts the others.
+  await pool.query(`CREATE TABLE IF NOT EXISTS order_views (
+      booking_id TEXT NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      PRIMARY KEY (booking_id, user_id)
+    )`);
   await setupPush();
   await doorCode();
   await pool.query('CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages(from_user_id, to_user_id, created_at DESC)');
@@ -793,7 +836,7 @@ const books = require('./money')(app, { pool, requireAuth, requireDesk, requireA
 
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '6.0' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '6.1' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
@@ -1277,14 +1320,8 @@ app.get('/api/messages', requireAuth, asyncRoute(async (req, res) => {
 
 app.get('/api/messages/unread-count', requireAuth, asyncRoute(async (req, res) => {
   touchPresence(req.user.id);
-  const r = await pool.query(
-    'SELECT COUNT(*)::int AS count FROM messages WHERE to_user_id=$1 AND read=FALSE',
-    [req.user.id]
-  );
   const news = req.user.role === 'admin' ? 0 : (await pool.query(`SELECT COUNT(*)::int AS n FROM posts p WHERE ${POST_LIVE} AND NOT EXISTS (SELECT 1 FROM post_views v WHERE v.post_id=p.id AND v.user_id=$2)`, [salonNow().today, req.user.id])).rows[0].n;
-  const topay = isDesk(req.user) ? await books.waitingCount() : 0;
-  const pending = isDesk(req.user) ? (await pool.query("SELECT COUNT(*)::int AS n FROM bookings WHERE status='Requested'")).rows[0].n : 0;
-  res.json({ count: r.rows[0].count, news, pending, topay });
+  res.json({ ...await countsFor(req.user.id), news });
 }));
 
 app.post('/api/messages', requireAuth, asyncRoute(async (req, res) => {
@@ -1343,7 +1380,7 @@ app.get('/api/admin/bookings', requireDesk, asyncRoute(async (req, res) => {
 async function tellStatus(b) {
   const what = `${b.service_name} ${whenText(b.appointment_date, b.appointment_time)}`;
   const who = await workerName(pool, b.worker_id);
-  if (b.status === 'Confirmed') return tellClient(b, 'Booking confirmed', `Your booking is confirmed: ${what}.${who ? ` ${who} will serve you.` : ''} We look forward to seeing you!`);
+  if (b.status === 'Confirmed') { const n = await placeOf(b); return tellClient(b, 'Booking confirmed', `Your booking is confirmed: ${what}.${n ? ` You are number ${n} in the queue for that day.` : ''}${who ? ` ${who} will serve you.` : ''} We look forward to seeing you!`); }
   if (b.status === 'Cancelled') return tellClient(b, 'Booking cancelled', `Your booking was cancelled: ${what}. Message us if you want another time.`);
   if (b.status === 'Completed') return tellClient(b, 'Thank you for coming', `Thank you for coming for ${b.service_name}! We would love a short review from you.`, 'review');
   if (b.status === 'Missed') return tellClient(b, 'We missed you', `We missed you for ${what}. Book another time whenever you are ready.`, 'book');
@@ -1354,6 +1391,7 @@ app.patch('/api/admin/bookings/:id', requireDesk, asyncRoute(async (req, res) =>
   const status = cleanText(req.body.status, 20);
   if (!['Requested', 'Confirmed', 'Completed', 'Cancelled', 'Missed'].includes(status)) return res.status(400).json({ error: 'Invalid status.' });
   const before = await pool.query('SELECT status FROM bookings WHERE id=$1', [id]);
+  if (status === 'Completed' && before.rows[0] && before.rows[0].status !== 'Completed' && await books.owed(id) > 0) return res.status(409).json({ error: 'Confirm the payment first. Then the service can be completed.', code: 'unpaid' });
   if (before.rows[0]?.status === 'Completed' && status !== 'Completed' && await books.hasMoney(id)) return res.status(409).json({ error: 'This visit is finished and has a payment, so it cannot change.' });
   if (status === 'Missed') {
     const b = await pool.query('SELECT appointment_date, appointment_time FROM bookings WHERE id=$1', [id]), now = salonNow(), x = b.rows[0];
@@ -1370,8 +1408,9 @@ app.patch('/api/admin/bookings/:id', requireDesk, asyncRoute(async (req, res) =>
   }
   const b = r.rows[0];
   if (status === 'Completed') await books.completed(b.id);
-  const told = await tellStatus(b);
-  if (b.worker_id && b.worker_id !== req.user.id && ['Confirmed', 'Cancelled'].includes(status)) push([b.worker_id], { title: status === 'Confirmed' ? 'New work for you' : 'Booking cancelled', body: `${b.customer_name}: ${b.service_name}, ${whenText(b.appointment_date, b.appointment_time)}`, tab: 'work' });
+  const told = before.rows[0]?.status === 'Missed' ? false : await tellStatus(b);
+  if (status === 'Confirmed' && before.rows[0].status === 'Requested') await announce(b, { except: req.user.id });
+  if (b.worker_id && b.worker_id !== req.user.id && status === 'Cancelled') push([b.worker_id], { title: 'Booking cancelled', body: `${b.customer_name}: ${b.service_name}, ${whenText(b.appointment_date, b.appointment_time)}`, tab: 'work' });
   tellNext();
   res.json({ ...b, clientNotified: told });
 }));
@@ -1391,7 +1430,7 @@ app.patch('/api/admin/bookings/:id/worker', requireDesk, asyncRoute(async (req, 
   const name = await workerName(pool, worker), work = `${b.customer_name}: ${b.service_name}, ${whenText(b.appointment_date, b.appointment_time)}`;
   let told = false;
   if (['Requested', 'Confirmed'].includes(b.status)) {
-    if (b.status === 'Confirmed' || b.queue_state) push([worker].filter(x => x !== req.user.id), { title: 'New work for you', body: work, tab: 'work' });
+    if (b.status === 'Confirmed') await announce(b, { except: req.user.id });
     if (old.rows[0].worker_id !== req.user.id) push([old.rows[0].worker_id], { title: 'Given to someone else', body: work, tab: 'work' });
     if (worker && (b.status === 'Confirmed' || old.rows[0].worker_asked)) told = await tellClient(b, 'Who will serve you', `${name} will serve you for ${b.service_name} ${whenText(b.appointment_date, b.appointment_time)}.`);
   }
@@ -1424,7 +1463,8 @@ async function moveBooking(req, res, byDesk) {
   let told = false;
   if (byDesk) told = await tellClient(b, 'New time for your booking', `Your booking for ${b.service_name} was moved from ${was} to ${is}. If this does not suit you, change it under Bookings or message us.`);
   else push(await deskIds(), { title: 'Client changed the time', body: `${b.customer_name}: ${b.service_name}, from ${was} to ${is}. Please confirm.`, tab: 'bookings' });
-  if (b.worker_id !== req.user.id) push([b.worker_id], { title: 'Time changed', body: `${b.customer_name}: ${b.service_name}, now ${is}`, tab: 'work' });
+  if (byDesk && old.status === 'Requested') await announce(b, { except: req.user.id });
+  else if (b.worker_id !== req.user.id) push([b.worker_id], { title: 'Time changed', body: `${b.customer_name}: ${b.service_name}, now ${is}`, tab: 'work' });
   res.json({ ...b, clientNotified: told });
 }
 app.patch('/api/admin/bookings/:id/move', requireDesk, asyncRoute((req, res) => moveBooking(req, res, true)));
@@ -1921,6 +1961,16 @@ app.post('/api/admin/staff/assign', requireAdmin, asyncRoute(async (req, res) =>
     [role, catStr, svcStr, person.id]
   );
   if (!r.rowCount) return res.status(404).json({ error: 'No user with that email. They must create an account first, then you assign them.' });
+  // The new job goes into their chat, and their open app changes by itself
+  const names = (await pool.query('SELECT name FROM services WHERE id = ANY($1) ORDER BY name', [serviceIds])).rows.map(x => x.name), work = [...categories, ...names].join(', ');
+  const place = (await pool.query("SELECT value FROM salon_settings WHERE key='salon_name'")).rows[0]?.value || salon.name, hello = `Hello ${person.full_name || ''}`.trim();
+  if (person.role !== role) {
+    const text = role === 'staff' ? `${hello}, welcome to the team! You are now a worker at ${place}. Your services: ${work}. Open the app to see My work and Bookings. When you arrive, tap "I am here". Then take the first client in the queue.`
+      : role === 'reception' ? `${hello}, welcome to the team! You are now the receptionist at ${place}. Open the app to confirm bookings, look after the queue and confirm payments.${work ? ` You also do: ${work}.` : ''}`
+      : `${hello}, you now have owner access at ${place}.`;
+    if (role === 'admin') push([person.id], { title: 'Your new position', body: text, tab: 'overview' });
+    else await tellClient({ id: null, user_id: person.id }, 'Your new position', text, 'messages');
+  } else if (role !== 'admin' && (person.staff_categories !== catStr || person.staff_services !== svcStr)) await tellClient({ id: null, user_id: person.id }, 'Your services changed', work ? `Your services at ${place} are now: ${work}.` : `You no longer have services of your own at ${place}.`, 'messages');
   res.json(r.rows[0]);
 }));
 
@@ -1968,6 +2018,8 @@ app.post('/api/admin/staff/demote', requireAdmin, asyncRoute(async (req, res) =>
     [id]
   );
   if (!r.rowCount) return res.status(404).json({ error: 'Staff not found.' });
+  await pool.query("UPDATE bookings SET worker_id=NULL, worker_asked=FALSE WHERE worker_id=$1 AND status IN ('Requested','Confirmed') AND COALESCE(queue_state,'waiting')='waiting'", [id]); // their open work goes back to the others
+  await tellClient({ id: null, user_id: id }, 'Your position changed', 'You are no longer on the staff list. Your account is a client account again, and you can still book with us.', 'messages');
   res.json(r.rows[0]);
 }));
 
@@ -2022,28 +2074,40 @@ async function queueRows(q = pool) {
   const now = salonNow();
   now.midnight = Date.now() - now.mins * 60000 - (Date.now() % 60000);
   const r = await q.query(`SELECT b.id, b.user_id, b.customer_name, b.phone, b.service_id, b.service_name, b.duration, b.appointment_date, b.appointment_time, b.status, b.notes, b.worker_id, b.worker_asked,
-      b.walk_in, b.queue_state, b.queue_key, b.queue_told, b.arrived_at, b.served_at, b.finished_at, b.price, ${books.PAID} AS paid, w.full_name AS worker_name
+      b.walk_in, b.queue_state, b.queue_key, b.queue_told, b.nags, b.arrived_at, b.served_at, b.work_done_at, b.finished_at, b.updated_at, b.price, ${books.PAID} AS paid, ${books.WAITING} AS sent, w.full_name AS worker_name
     FROM bookings b LEFT JOIN users w ON w.id=b.worker_id
     WHERE (b.appointment_date=$1 AND (b.status='Confirmed' OR b.status='Requested' OR (b.status='Completed' AND b.queue_state='done')))
-       OR (b.queue_state IN ('waiting','serving') AND b.status='Confirmed' AND b.arrived_at > NOW() - INTERVAL '16 hours')
+       OR (b.queue_state='waiting' AND b.status='Confirmed' AND b.arrived_at > NOW() - INTERVAL '16 hours') OR (b.queue_state='serving' AND b.status='Confirmed')
     ORDER BY b.appointment_time, b.created_at`, [now.today]);
-  const waiting = r.rows.filter(b => b.queue_state === 'waiting' && b.status === 'Confirmed').map(b => ({ ...b, rank: queueRank(b, now) }))
-    .sort((a, b) => a.rank - b.rank || new Date(a.arrived_at) - new Date(b.arrived_at));
+  // A confirmed booking for today is in the queue at once. `here` says that the person has really arrived.
+  const waiting = r.rows.filter(b => b.status === 'Confirmed' && (!b.queue_state || b.queue_state === 'waiting')).map(b => ({ ...b, here: b.queue_state === 'waiting', rank: queueRank(b, now) }))
+    .sort((a, b) => a.rank - b.rank || (b.here - a.here) || new Date(a.arrived_at || 0) - new Date(b.arrived_at || 0) || (a.id < b.id ? -1 : 1));
   // Only people who wait for the same worker, or for anyone, are really in front
-  waiting.forEach((b, i) => { b.before = waiting.slice(0, i).filter(x => !x.worker_id || !b.worker_id || x.worker_id === b.worker_id).length; });
+  waiting.forEach((b, i) => { b.no = i + 1; b.before = waiting.slice(0, i).filter(x => !x.worker_id || !b.worker_id || x.worker_id === b.worker_id).length; });
   return {
     now, waiting,
-    expected: r.rows.filter(b => !b.queue_state && b.appointment_date === now.today),
+    asks: r.rows.filter(b => b.status === 'Requested'),
     serving: r.rows.filter(b => b.queue_state === 'serving' && b.status === 'Confirmed').sort((a, b) => new Date(a.served_at) - new Date(b.served_at)),
     done: r.rows.filter(b => b.queue_state === 'done').sort((a, b) => new Date(b.finished_at) - new Date(a.finished_at))
   };
 }
+// The queue of a coming day is simply the order of the times
+const COMING = `SELECT b.id, b.user_id, b.customer_name, b.phone, b.service_id, b.service_name, b.duration, b.appointment_date, b.appointment_time, b.notes, b.worker_id, b.worker_asked, w.full_name AS worker_name, s.category,
+    ROW_NUMBER() OVER (PARTITION BY b.appointment_date ORDER BY b.appointment_time, b.created_at, b.id)::int AS no
+  FROM bookings b LEFT JOIN users w ON w.id=b.worker_id LEFT JOIN services s ON s.id=b.service_id
+  WHERE b.status='Confirmed' AND b.appointment_date > $1::date AND b.appointment_date <= $1::date + 30 ORDER BY b.appointment_date, no`;
+async function placeOf(b) {
+  const today = salonNow().today, day = String(b.appointment_date).slice(0, 10);
+  if (day < today) return 0;
+  const list = day === today ? (await queueRows()).waiting : (await pool.query(COMING, [today])).rows;
+  return list.find(x => x.id === b.id)?.no || 0;
+}
 // Tells people once when nobody is left in front of them
 function tellNext() {
   (async () => {
-    const { waiting } = await queueRows();
-    for (const b of waiting.filter(x => x.before === 0 && !x.queue_told)) {
-      const r = await pool.query("UPDATE bookings SET queue_told=TRUE WHERE id=$1 AND NOT queue_told AND queue_state='waiting'", [b.id]);
+    const { waiting, now } = await queueRows();
+    for (const b of waiting.filter(x => x.before === 0 && !x.queue_told && (x.here || toMins(x.appointment_time) - now.mins <= 30))) {
+      const r = await pool.query("UPDATE bookings SET queue_told=TRUE WHERE id=$1 AND NOT queue_told AND status='Confirmed' AND COALESCE(queue_state,'waiting')='waiting'", [b.id]);
       if (r.rowCount && b.user_id) push([b.user_id], { title: 'You are next', body: `Please stay close. ${b.service_name} is coming up.`, tab: 'home' });
     }
   })().catch(e => console.warn('Queue:', e.message));
@@ -2054,8 +2118,8 @@ app.get('/api/desk/queue', requireDesk, asyncRoute(async (req, res) => {
   const team = await pool.query(`SELECT id, full_name AS name, avatar_url, role, staff_categories, staff_services, ${ON_DUTY} AS on_duty FROM users WHERE role IN ('admin','staff','reception') ORDER BY full_name`);
   res.json({
     today: q.now.today, mins: q.now.mins,
-    expected: q.expected.map(slim), waiting: q.waiting.map(slim), serving: q.serving.map(slim), done: q.done.map(slim),
-    team: team.rows.filter(u => u.role === 'staff' || u.staff_categories || u.staff_services).map(u => ({ id: u.id, name: u.name || 'Worker', avatarUrl: u.avatar_url || '', onDuty: u.on_duty, cats: listOf(u.staff_categories), svcs: listOf(u.staff_services), with: q.serving.filter(b => b.worker_id === u.id).map(b => b.customer_name) }))
+    asks: q.asks.map(slim), coming: (await pool.query(COMING, [q.now.today])).rows, waiting: q.waiting.map(slim), serving: q.serving.map(slim), done: q.done.map(slim),
+    team: team.rows.filter(u => u.role === 'staff' || u.staff_categories || u.staff_services).map(u => ({ id: u.id, name: u.name || 'Worker', avatarUrl: u.avatar_url || '', onDuty: u.on_duty, cats: listOf(u.staff_categories), svcs: listOf(u.staff_services), with: q.serving.filter(b => b.worker_id === u.id && !b.work_done_at).map(b => b.customer_name) }))
   });
 }));
 async function addToQueue({ userId = null, name, phone = '', svc, workerId = null, price, offer = null }) {
@@ -2064,6 +2128,7 @@ async function addToQueue({ userId = null, name, phone = '', svc, workerId = nul
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'Confirmed',$11,$12,$13,$14,TRUE,'waiting',NOW())`, [id, userId, name, phone, svc.id, svc.name, price, svc.duration, now.today, toTime(now.mins), offer ? svc.price : null, offer ? offer.id : null, workerId, !!workerId]);
   return id;
 }
+const announceId = async (id, except) => announce((await pool.query('SELECT * FROM bookings WHERE id=$1', [id])).rows[0], { title: 'Someone is waiting', except });
 async function pickForQueue(body) {
   const r = await pool.query('SELECT id,name,category,price,duration FROM services WHERE id=$1 AND active=TRUE', [cleanText(body.service, 80)]);
   if (!r.rowCount) return { error: 'Choose a service.' };
@@ -2081,39 +2146,56 @@ app.post('/api/desk/walkins', requireDesk, asyncRoute(async (req, res) => {
   // If this phone already has an account, the visit shows in that client's app too
   const known = phone ? await pool.query("SELECT id FROM users WHERE phone_norm=$1 AND role='client'", [normPhone(phone)]) : { rows: [] };
   const id = await addToQueue({ ...p, name, phone, userId: known.rows[0]?.id || null });
-  if (p.workerId && p.workerId !== req.user.id) push([p.workerId], { title: 'Someone is waiting for you', body: `${name}: ${p.svc.name}`, tab: 'work' });
+  await announceId(id, req.user.id);
   tellNext();
   res.status(201).json({ ok: true, id, linked: !!known.rows.length });
 }));
+
+// Finishes a visit when the work is done and everything is paid, whichever comes last
+async function completeVisit(id) {
+  const n = (await pool.query(`UPDATE bookings b SET queue_state='done', status='Completed', finished_at=work_done_at, updated_at=NOW()
+    WHERE id=$1 AND status='Confirmed' AND queue_state='serving' AND work_done_at IS NOT NULL AND price <= ${books.PAID} RETURNING *`, [id])).rows[0];
+  if (!n) return null;
+  await books.completed(n.id);
+  await tellStatus(n);
+  tellNext();
+  return n;
+}
+books.hooks.paid = completeVisit;
 
 async function queueStep(b, step, body) {
   const set = (sql, vals = []) => pool.query(`UPDATE bookings SET ${sql}, updated_at=NOW() WHERE id=$1 RETURNING *`, [b.id, ...vals]).then(r => r.rows[0]);
   if (step === 'arrive') {
     if (b.queue_state || !['Requested', 'Confirmed'].includes(b.status)) return { error: 'This person is already in the queue.' };
-    const n = await set("queue_state='waiting', arrived_at=NOW(), status='Confirmed', queue_key=NULL, queue_told=FALSE");
-    push([n.worker_id], { title: 'Your client is here', body: `${n.customer_name}: ${n.service_name}`, tab: 'work' });
+    const n = await set("queue_state='waiting', arrived_at=NOW(), status='Confirmed', queue_told=FALSE");
+    if (b.status === 'Requested') await announce(n);
+    else push([n.worker_id], { title: 'Your client is here', body: `${n.customer_name}: ${n.service_name}`, tab: 'work' });
     return n;
   }
   if (step === 'serve') {
-    if (b.queue_state !== 'waiting') return { error: 'This person is not waiting.' };
+    if (b.status !== 'Confirmed' || !(b.queue_state === 'waiting' || (!b.queue_state && b.appointment_date === salonNow().today))) return { error: 'This person is not in the queue today.' };
     const worker = body.worker === undefined ? b.worker_id : cleanText(body.worker, 30) || null;
     if (worker && !(await pool.query("SELECT 1 FROM users WHERE id=$1 AND role IN ('admin','staff','reception')", [worker])).rowCount) return { error: 'Choose one of your workers.' };
-    const n = await set("queue_state='serving', served_at=NOW(), worker_asked = worker_asked AND worker_id IS NOT DISTINCT FROM $2, worker_id=$2", [worker]);
+    const n = await set("queue_state='serving', served_at=NOW(), work_done_at=NULL, arrived_at=COALESCE(arrived_at, NOW()), worker_asked = worker_asked AND worker_id IS NOT DISTINCT FROM $2, worker_id=$2", [worker]);
     const who = await workerName(pool, worker);
     if (n.user_id) push([n.user_id], { title: 'It is your turn', body: `${n.service_name}${who ? ` with ${who}` : ''}. Please come in.`, tab: 'home' });
+    const owed = await books.owed(n.id);
+    if (owed > 0) push(await deskIds(body.by), { title: 'Confirm payment', body: `${n.customer_name}: ${n.service_name}, ${salon.currency} ${owed.toLocaleString('en-KE')}`, tab: 'queue', tag: 'pay-' + n.id, loud: true });
     if (body.by !== worker) push([worker], { title: 'Your next client', body: `${n.customer_name}: ${n.service_name}`, tab: 'work' });
     return n;
   }
   if (step === 'finish') {
     if (b.queue_state !== 'serving') return { error: 'This person is not being served.' };
-    const n = await set("queue_state='done', status='Completed', finished_at=NOW()");
-    await books.completed(n.id);
-    if (body.worker_did) push(await deskIds(), { title: 'Please take the payment', body: `${n.customer_name}: ${n.service_name} is finished`, tab: 'queue' });
-    await tellStatus(n);
-    return n;
+    const owed = await books.owed(b.id);
+    // Without the payment a service can't be completed. The worker can still say that the work is done.
+    if (owed > 0 && !body.worker_did) return { error: 'Confirm the payment first. Then the service can be completed.' };
+    const n = await set('work_done_at=COALESCE(work_done_at, NOW())');
+    if (await completeVisit(b.id)) return n;
+    push(await deskIds(), { title: 'Confirm payment', body: `${n.customer_name} is finished: ${n.service_name}, ${salon.currency} ${owed.toLocaleString('en-KE')}`, tab: 'queue', tag: 'pay-' + n.id, loud: true });
+    return { ...n, waitingPay: true };
   }
   if (step === 'back') { // one step back, for a wrong tap
-    if (b.queue_state === 'serving') return set("queue_state='waiting', served_at=NULL");
+    if (b.queue_state === 'serving') return set("queue_state='waiting', served_at=NULL, work_done_at=NULL");
     if (b.queue_state === 'waiting' && !b.walk_in) return set('queue_state=NULL, arrived_at=NULL, queue_key=NULL, queue_told=FALSE');
     return { error: 'This cannot be changed back.' };
   }
@@ -2151,36 +2233,107 @@ app.get('/api/my/work', requireAuth, asyncRoute(async (req, res) => {
   const [q, next, me] = await Promise.all([queueRows(),
     pool.query("SELECT id, customer_name, service_name, duration, appointment_date, appointment_time, notes FROM bookings WHERE worker_id=$1 AND status='Confirmed' AND queue_state IS NULL AND appointment_date > $2::date ORDER BY appointment_date, appointment_time LIMIT 60", [req.user.id, now.today]),
     pool.query(`SELECT ${ON_DUTY} AS on_duty FROM users WHERE id=$1`, [req.user.id])]);
-  const mine = l => l.filter(b => b.worker_id === req.user.id).map(b => ({ id: b.id, customer_name: b.customer_name, service_name: b.service_name, duration: b.duration, appointment_date: b.appointment_date, appointment_time: b.appointment_time, notes: b.notes, walk_in: b.walk_in, arrived_at: b.arrived_at, served_at: b.served_at }));
-  res.json({ onDuty: me.rows[0].on_duty, waiting: mine(q.waiting), serving: mine(q.serving), expected: mine(q.expected.filter(b => b.status === 'Confirmed')), done: mine(q.done), next: next.rows });
+  const mine = l => l.filter(b => b.worker_id === req.user.id).map(b => ({ id: b.id, customer_name: b.customer_name, service_name: b.service_name, duration: b.duration, appointment_date: b.appointment_date, appointment_time: b.appointment_time, notes: b.notes, walk_in: b.walk_in, arrived_at: b.arrived_at, served_at: b.served_at, work_done_at: b.work_done_at, here: b.here, no: b.no, asked: b.worker_asked, paid: b.price <= b.paid }));
+  res.json({ onDuty: me.rows[0].on_duty, waiting: mine(q.waiting), serving: mine(q.serving), done: mine(q.done), next: next.rows });
 }));
 app.patch('/api/my/work/:id', requireAuth, asyncRoute(async (req, res) => {
   const step = cleanText(req.body.step, 10);
   const f = await pool.query('SELECT * FROM bookings WHERE id=$1 AND worker_id=$2', [cleanText(req.params.id, 30), req.user.id]);
   if (req.user.role === 'client' || !f.rowCount) return res.status(404).json({ error: 'This work is not yours any more.' });
   if (!['serve', 'finish'].includes(step)) return res.status(400).json({ error: 'Unknown step.' });
+  if (step === 'serve') {
+    const busy = await pool.query("SELECT customer_name FROM bookings WHERE worker_id=$1 AND status='Confirmed' AND queue_state='serving' AND work_done_at IS NULL AND id<>$2", [req.user.id, f.rows[0].id]);
+    if (busy.rowCount) return res.status(409).json({ error: `Finish ${busy.rows[0].customer_name} first.` });
+  }
   const out = await queueStep(f.rows[0], step, { by: req.user.id, worker_did: true });
   if (out.error) return res.status(409).json({ error: out.error });
   tellNext();
+  res.json({ ok: true, waitingPay: !!out.waitingPay });
+}));
+
+// ---- Bookings a free worker can take, always the first one in the queue ----
+async function ordersFor(q, user) {
+  const u = (await q.query(`SELECT staff_categories, staff_services, ${ON_DUTY} AS on_duty FROM users WHERE id=$1`, [user.id])).rows[0];
+  const cats = listOf(u.staff_categories), svcs = listOf(u.staff_services);
+  const kind = new Map((await q.query('SELECT id, category FROM services')).rows.map(x => [x.id, x.category])), fits = b => cats.includes(kind.get(b.service_id)) || svcs.includes(b.service_id);
+  const line = await queueRows(q), now = line.now.mins, seen = new Set((await q.query('SELECT booking_id FROM order_views WHERE user_id=$1', [user.id])).rows.map(x => x.booking_id));
+  // The minutes this work takes: from now, or from its time if that comes later
+  const span = b => { const a = b.here || b.appointment_date < line.now.today ? now : Math.max(now, toMins(b.appointment_time)); return [a, a + Number(b.duration)]; };
+  const mine = line.waiting.filter(b => b.worker_id === user.id), busy = line.serving.find(b => b.worker_id === user.id && !b.work_done_at);
+  const free = line.waiting.filter(b => !b.worker_id && fits(b)), clash = b => mine.some(m => span(m)[0] < span(b)[1] && span(b)[0] < span(m)[1]);
+  const first = u.on_duty && !busy ? free.find(b => !clash(b)) : null;
+  const show = b => ({ id: b.id, no: b.no, customer_name: b.customer_name, service_name: b.service_name, duration: b.duration, appointment_date: b.appointment_date, appointment_time: b.appointment_time, notes: b.notes, walk_in: !!b.walk_in, here: !!b.here, arrived_at: b.arrived_at || null, asked: b.worker_asked, isNew: !seen.has(b.id) });
+  const coming = (await q.query(COMING, [line.now.today])).rows.filter(b => b.worker_id === user.id || (!b.worker_id && (cats.includes(b.category) || svcs.includes(b.service_id))));
+  return { onDuty: u.on_duty, busy: busy ? busy.customer_name : '', take: first ? first.id : null, free: free.map(b => ({ ...show(b), clash: clash(b) })), mine: mine.map(show), coming: coming.map(b => ({ ...show(b), mine: b.worker_id === user.id })) };
+}
+const requireWorker = (req, res, next) => requireAuth(req, res, () => req.user.role === 'client' ? res.status(403).json({ error: 'Only for workers.' }) : next());
+app.get('/api/my/orders', requireWorker, asyncRoute(async (req, res) => res.json(await ordersFor(pool, req.user))));
+app.post('/api/my/orders/seen', requireWorker, asyncRoute(async (req, res) => {
+  const ids = (Array.isArray(req.body.ids) ? req.body.ids : []).slice(0, 300).map(x => cleanText(x, 30));
+  if (ids.length) await pool.query('INSERT INTO order_views(booking_id,user_id) SELECT id,$2 FROM bookings WHERE id = ANY($1) ON CONFLICT DO NOTHING', [ids, req.user.id]);
   res.json({ ok: true });
 }));
+app.post('/api/my/orders/:id/take', requireWorker, asyncRoute(async (req, res) => {
+  const id = cleanText(req.params.id, 30), c = await pool.connect();
+  let b, error;
+  try {
+    await c.query('BEGIN');
+    // One worker at a time, so two people can never take the same client
+    await c.query("SELECT pg_advisory_xact_lock(hashtext('salon-take'))");
+    const o = await ordersFor(c, req.user), want = o.free.find(x => x.id === id);
+    if (!want) error = 'Somebody else just took this one. Take the next one.';
+    else if (!o.onDuty) error = 'Tap "I am here" first.';
+    else if (o.busy) error = `Finish ${o.busy} first.`;
+    else if (o.take !== id) error = want.clash ? 'You already have a client at that time.' : `Take number ${o.free.find(x => x.id === o.take)?.no} first, so the queue stays fair.`;
+    else {
+      b = (await c.query('UPDATE bookings SET worker_id=$1, worker_asked=FALSE, updated_at=NOW() WHERE id=$2 AND worker_id IS NULL RETURNING *', [req.user.id, id])).rows[0];
+      if (b) await c.query('INSERT INTO order_views(booking_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING', [id, req.user.id]);
+      else error = 'Somebody else just took this one. Take the next one.';
+    }
+    await c.query('COMMIT');
+  } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { c.release(); }
+  if (error) return res.status(409).json({ error });
+  await tellClient(b, 'Who will serve you', `${req.user.fullName || 'Your worker'} will serve you for ${b.service_name}.`, 'home');
+  tellNext();
+  res.json({ ok: true });
+}));
+app.post('/api/my/orders/:id/release', requireWorker, asyncRoute(async (req, res) => {
+  const b = (await pool.query("UPDATE bookings SET worker_id=NULL, updated_at=NOW() WHERE id=$1 AND worker_id=$2 AND NOT worker_asked AND status='Confirmed' AND COALESCE(queue_state,'waiting')='waiting' RETURNING *", [cleanText(req.params.id, 30), req.user.id])).rows[0];
+  if (!b) return res.status(409).json({ error: 'You cannot give this one back. Please tell the desk.' });
+  await announce(b, { title: 'A client needs a worker', except: req.user.id });
+  res.json({ ok: true });
+}));
+// Calls again after 3, 6 and 9 minutes when a client waits and no worker has taken them
+async function callAgain() {
+  const { waiting, now } = await queueRows();
+  for (const b of waiting.filter(x => !x.worker_id && x.nags < 3 && (x.here || toMins(x.appointment_time) <= now.mins))) {
+    const since = Math.max(b.here ? new Date(b.arrived_at).getTime() : now.midnight + toMins(b.appointment_time) * 60000, b.nags ? 0 : new Date(b.updated_at).getTime());
+    if (Date.now() - since < (b.nags + 1) * 3 * 60000) continue;
+    const r = await pool.query('UPDATE bookings SET nags=nags+1 WHERE id=$1 AND nags=$2', [b.id, b.nags]);
+    if (!r.rowCount) continue;
+    await announce(b, { title: 'Still waiting for a worker', fresh: false });
+    if (b.nags === 2) push(await deskIds(), { title: 'No worker has taken this client', body: `${b.customer_name}: ${b.service_name}`, tab: 'queue', tag: 'none-' + b.id, loud: true });
+  }
+}
 
 // ---- The client's own place, and the poster at the door ----
 app.get('/api/my/queue', requireAuth, asyncRoute(async (req, res) => {
-  const { waiting, serving } = await queueRows();
-  const b = serving.find(x => x.user_id === req.user.id) || waiting.find(x => x.user_id === req.user.id);
-  res.json(b ? { id: b.id, state: b.queue_state, service: b.service_name, worker: b.worker_name || '', before: b.before ?? 0, early: b.walk_in || b.appointment_date < salonNow().today || toMins(b.appointment_time) <= salonNow().mins ? '' : String(b.appointment_time).slice(0, 5) } : null);
+  const { waiting, serving, now } = await queueRows(), me = x => x.user_id === req.user.id;
+  const b = serving.find(x => me(x) && !x.work_done_at) || waiting.find(x => me(x) && x.here) || waiting.find(me);
+  if (b) return res.json({ id: b.id, state: b.queue_state || 'booked', today: true, no: (b.before ?? 0) + 1, service: b.service_name, worker: b.worker_name || '', before: b.before ?? 0, time: b.walk_in ? '' : String(b.appointment_time).slice(0, 5), early: b.walk_in || b.appointment_date < now.today || toMins(b.appointment_time) <= now.mins ? '' : String(b.appointment_time).slice(0, 5) });
+  const c = (await pool.query(COMING, [now.today])).rows.find(me);
+  res.json(c ? { id: c.id, state: 'booked', today: false, no: c.no, service: c.service_name, worker: c.worker_name || '', before: c.no - 1, day: c.appointment_date, time: String(c.appointment_time).slice(0, 5) } : null);
 }));
 const sameDoor = async code => { const a = Buffer.from(await doorCode()), b = Buffer.from(String(code || '')); return a.length === b.length && crypto.timingSafeEqual(a, b); };
 app.post('/api/queue/check', requireAuth, bookingLimiter, asyncRoute(async (req, res) => {
   if (!(await sameDoor(req.body.code))) return res.status(403).json({ error: 'This code is old. Please scan the poster at our door again, or ask at the desk.' });
   const q = await queueRows();
-  res.json({ inQueue: [...q.waiting, ...q.serving].some(b => b.user_id === req.user.id), booked: q.expected.filter(b => b.user_id === req.user.id).map(b => ({ id: b.id, service: b.service_name, time: String(b.appointment_time).slice(0, 5) })) });
+  res.json({ inQueue: [...q.waiting.filter(b => b.here), ...q.serving].some(b => b.user_id === req.user.id), booked: [...q.waiting.filter(b => !b.here), ...q.asks].filter(b => b.user_id === req.user.id).map(b => ({ id: b.id, service: b.service_name, time: String(b.appointment_time).slice(0, 5) })) });
 }));
 app.post('/api/queue/join', requireAuth, bookingLimiter, asyncRoute(async (req, res) => {
   if (!(await sameDoor(req.body.code))) return res.status(403).json({ error: 'This code is old. Please scan the poster at our door again, or ask at the desk.' });
   const q = await queueRows();
-  if ([...q.waiting, ...q.serving].some(b => b.user_id === req.user.id)) return res.status(409).json({ error: 'You are already in the queue.', code: 'already' });
+  if ([...q.waiting.filter(b => b.here), ...q.serving].some(b => b.user_id === req.user.id)) return res.status(409).json({ error: 'You are already in the queue.', code: 'already' });
   if (req.body.booking) {
     const f = await pool.query('SELECT * FROM bookings WHERE id=$1 AND user_id=$2 AND appointment_date=$3', [cleanText(req.body.booking, 30), req.user.id, q.now.today]);
     if (!f.rowCount) return res.status(404).json({ error: 'Booking not found.' });
@@ -2191,9 +2344,8 @@ app.post('/api/queue/join', requireAuth, bookingLimiter, asyncRoute(async (req, 
     const p = await pickForQueue(req.body);
     if (p.error) return res.status(400).json({ error: p.error });
     const name = req.user.fullName || 'Client';
-    await addToQueue({ ...p, name, phone: req.user.phone || '', userId: req.user.id });
+    await announceId(await addToQueue({ ...p, name, phone: req.user.phone || '', userId: req.user.id }));
     push(await deskIds(), { title: 'New person in the queue', body: `${name}: ${p.svc.name}`, tab: 'queue' });
-    push([p.workerId], { title: 'Someone is waiting for you', body: `${name}: ${p.svc.name}`, tab: 'work' });
   }
   tellNext();
   res.status(201).json({ ok: true });
@@ -2256,5 +2408,5 @@ app.use((err, req, res, next) => {
 
 initDb()
   .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`Pinnacle BeautyParlour v6 listening on ${PORT}`)))
-  .then(() => { const run = () => sendReminders().catch(e => console.error('Reminders:', e.message)); setTimeout(run, 5000); setInterval(run, 5 * 60 * 1000).unref(); })
+  .then(() => { const run = () => sendReminders().catch(e => console.error('Reminders:', e.message)); setInterval(() => callAgain().catch(e => console.error('Calls:', e.message)), 60000).unref(); setTimeout(run, 5000); setInterval(run, 5 * 60 * 1000).unref(); })
   .catch(err => { console.error('Startup failed:', err); process.exit(1); });

@@ -622,3 +622,8 @@ label.who input { width: 20px; min-height: 0; padding: 0; height: 20px; flex: no
 @media (min-width: 821px) { .chat:not(.solo) #chatBack { display: none; } .toast { bottom: 34px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; scroll-behavior: auto !important; } .dots i { opacity: 1; } }
 .strip > div { padding: 14px 16px; }
+
+/* Bookings a worker can take */
+.take-say { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; font-weight: 600; }
+.bk.take { background: var(--soft); border-radius: 14px; padding-left: 12px; padding-right: 12px; }
+.pill.new { background: var(--gold); color: #1d1608; }

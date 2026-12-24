@@ -25,13 +25,13 @@ async function paySheet(b, done) {
   let d;
   try { d = await api('/api/desk/money'); } catch (e) { return toast(e.message); }
   const left = b.price - b.paid, owner = user.role === 'admin';
-  const box = openSheet('Take a payment', `<form class="form"><div class="chosen"><strong>${esc(b.customer_name)}: ${esc(b.service_name)}</strong><span>Price ${money(b.price)}${b.paid ? `, already paid ${money(b.paid)}` : ''}</span><span>Left to pay: <b>${money(left)}</b></span></div>
-    <div class="pair"><label>Amount paid (${esc(config.currency)})<input name="amount" type="number" inputmode="numeric" min="0" step="1" max="${left}" value="${left}"></label>
+  const box = openSheet('Confirm payment', `<form class="form"><div class="chosen"><strong>${esc(b.customer_name)}: ${esc(b.service_name)}</strong><span>Price ${money(b.price)}${b.paid ? `, already paid ${money(b.paid)}` : ''}</span><span>Left to pay: <b>${money(left)}</b></span></div>
+    <div class="${owner ? 'pair' : ''}">${owner ? `<label>Amount paid (${esc(config.currency)})<input name="amount" type="number" inputmode="numeric" min="0" step="1" max="${left}" value="${left}"></label>` : `<input name="amount" type="hidden" value="${left}">`}
     <label>Tip for the worker, if any<input name="tip" type="number" inputmode="numeric" min="0" step="1" placeholder="0"></label></div>
     <fieldset><legend>How did they pay?</legend>${wayPick(d.ways)}</fieldset>
     <label class="code-row">M-Pesa code from the SMS<input name="code" autocomplete="off" autocapitalize="characters" maxlength="14" placeholder="TLO4XY12AB"></label>
     ${owner ? `<label>Day it was paid<input name="day" type="date" value="${d.today}" max="${d.today}"></label>` : ''}
-    <p class="pay-sum" aria-live="polite"></p><div class="feedback" aria-live="polite"></div><button type="submit" class="btn btn-main big">Save the payment</button>
+    <p class="pay-sum" aria-live="polite"></p><div class="feedback" aria-live="polite"></div><button type="submit" class="btn btn-main big">Confirm payment</button>
     ${owner ? '<button type="button" class="link" data-price>The price is different</button>' : ''}</form>`);
   const f = box.querySelector('form');
   const draw = () => {
@@ -47,7 +47,7 @@ async function paySheet(b, done) {
       if (e.code !== 'same-code' || !confirm(`${e.message}\n\nDid one M-Pesa payment pay for both?`)) throw e;
       r = await send('/api/desk/payments', { ...body, again: true });
     }
-    closeSheet(); toast(`Saved. Receipt ${r.receipt}.`); done?.(); receiptSheet(r.id);
+    closeSheet(); toast(r.finished ? `Paid and completed. Receipt ${r.receipt}.` : `Paid. Receipt ${r.receipt}.`); done?.(); checkUnread(); receiptSheet(r.id);
   });
   f.querySelector('[data-price]')?.addEventListener('click', () => visitSheet(b, done, true));
 }
@@ -193,7 +193,8 @@ async function viewPayments(box) {
     const item = (t, s, act) => `<article class="bk pay-row"><div class="bk-main"><strong>${t}</strong>${s}</div><div class="bk-act">${act}</div></article>`;
     box.innerHTML = `<div class="two"><div class="stack">
       <section class="card rows z-special tint"><h2>Payments to check <b class="count">${d.waiting.length}</b></h2>${d.waiting.map(p => item(`${esc(p.customer_name)}, ${money(p.amount)}`, `<span>${esc(p.service_name)}, ${esc(p.way)}</span><span>Code <b class="mono">${esc(p.code)}</b>, sent ${esc(dayWord(p.day))}</span>`, `<button type="button" class="btn btn-main" data-ok="${esc(p.id)}">Received</button><button type="button" class="btn btn-line" data-no="${esc(p.id)}">Not received</button>`)).join('') || '<p class="quiet">Nothing to check. When a client pays from the app, compare the code with your M-Pesa messages here.</p>'}</section>
-      <section class="card rows"><h2>Finished, not fully paid <b class="count">${d.owed.length}</b></h2>${d.owed.map(b => item(esc(b.customer_name), `<span>${esc(b.service_name)}, ${esc(dayWord(b.day))}</span><span>Left to pay: <b>${money(b.price - b.paid)}</b></span>`, `<button type="button" class="btn btn-main" data-pay="${esc(b.id)}">Take payment</button>`)).join('') || '<p class="quiet">Everybody has paid.</p>'}</section>
+      ${d.due.length ? `<section class="card rows"><h2>Being served, not paid yet <b class="count">${d.due.length}</b></h2>${d.due.map(b => item(esc(b.customer_name), `<span>${esc(b.service_name)}${b.worker_name ? `, with ${esc(b.worker_name)}` : ''}${b.work_done_at ? '. Work done' : ''}</span><span>To pay: <b>${money(b.price - b.paid)}</b></span>`, b.sent ? '<span class="quiet">Check the code above</span>' : `<button type="button" class="btn btn-main" data-pay="${esc(b.id)}">Confirm payment</button>`)).join('')}</section>` : ''}
+      <section class="card rows"><h2>Finished, not fully paid <b class="count">${d.owed.length}</b></h2>${d.owed.map(b => item(esc(b.customer_name), `<span>${esc(b.service_name)}, ${esc(dayWord(b.day))}</span><span>Left to pay: <b>${money(b.price - b.paid)}</b></span>`, `<button type="button" class="btn btn-main" data-pay="${esc(b.id)}">Confirm payment</button>`)).join('') || '<p class="quiet">Everybody has paid.</p>'}</section>
       ${owner && d.lost.length ? `<section class="card rows"><h2>Paid, but the visit did not happen</h2>${d.lost.map(b => item(`${esc(b.customer_name)}, ${money(b.paid)}`, `<span>${esc(b.service_name)}, ${b.status === 'Missed' ? 'did not come' : 'cancelled'}</span>`, `<button type="button" class="btn btn-soft" data-keep="${esc(b.id)}">Keep it</button><button type="button" class="btn btn-line" data-back="${esc(b.id)}">Give back</button>`)).join('')}</section>` : ''}
       <section class="card rows"><h2>Recorded today <b class="count">${d.taken.filter(p => p.status === 'ok').length}</b></h2>${d.taken.map(p => item(`${esc(p.customer_name)}, ${p.status === 'cancelled' ? `<s>${money(p.amount + p.tip)}</s>` : money(p.amount + p.tip)}`, `<span>${esc(p.service_name)}, ${esc(p.way)} ${esc(p.code)}</span><span>${esc(p.receipt)}, by ${esc(p.by_name)}${p.status === 'cancelled' ? `. Cancelled: ${esc(p.cancel_reason)}` : ''}</span>`, `<button type="button" class="btn btn-soft" data-receipt="${esc(p.id)}">Receipt</button>`)).join('') || '<p class="quiet">No payments today yet.</p>'}</section></div>
       <form class="card form" id="cashForm"><h2>Count the cash</h2><p class="quiet">Do this at the end of the day.</p>
@@ -213,7 +214,7 @@ async function viewPayments(box) {
       try {
         if (g('ok')) { const p = d.waiting.find(x => x.id === g('ok')); if (confirm(`Did ${money(p.amount)} with code ${p.code} really arrive?`)) { const r = await send(`/api/desk/payments/${encodeURIComponent(p.id)}/confirm`, {}); toast(`Confirmed. Receipt ${r.receipt} was sent to the client.`); load(); checkUnread(); } }
         if (g('no')) { const why = askWhy('This payment did not arrive? The client is told.'); if (why !== null) { await send(`/api/desk/payments/${encodeURIComponent(g('no'))}/cancel`, { reason: why }); toast('The client was told'); load(); checkUnread(); } }
-        if (g('pay')) paySheet(d.owed.find(x => x.id === g('pay')), load);
+        if (g('pay')) paySheet([...d.due, ...d.owed].find(x => x.id === g('pay')), load);
         if (g('receipt')) receiptSheet(g('receipt'));
         if (g('keep') && confirm('Keep this money? It stays in your income.')) { await send(`/api/admin/visits/${encodeURIComponent(g('keep'))}/keep-deposit`, {}); load(); }
         if (g('back')) refundSheet(d.lost.find(x => x.id === g('back')), load);
