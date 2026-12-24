@@ -51,14 +51,6 @@ async function paySheet(b, done) {
   });
   f.querySelector('[data-price]')?.addEventListener('click', () => visitSheet(b, done, true));
 }
-async function receiptSheet(id) {
-  let r;
-  try { r = await api('/api/receipts/' + encodeURIComponent(id)); } catch (e) { return toast(e.message); }
-  const row = (k, v, b) => v ? `<div><dt>${k}</dt><dd>${b ? `<b>${esc(v)}</b>` : esc(v)}</dd></div>` : '';
-  openSheet(r.kind === 'refund' ? 'Money given back' : 'Receipt', `<div class="receipt ${r.cancelled ? 'void' : ''}"><div class="receipt-top">${logoHtml(84, false)}<strong>${esc(r.business)}</strong><span>${r.cancelled ? 'CANCELLED, ' : ''}${esc(r.no)}</span></div>
-    <dl>${row('Date', r.day)}${row('Client', r.client)}${row('Service', r.service)}${row('Worker', r.worker)}${row('Price', money(r.price))}${row(r.kind === 'refund' ? 'Given back' : r.kind === 'deposit' ? 'Deposit' : 'Paid', money(Math.abs(r.amount)), true)}${row('Tip', r.tip && money(r.tip))}${row('Paid with', `${r.way} ${r.code}`)}${row('Left to pay', money(r.left), true)}</dl><p>Thank you!</p></div>
-    <div class="row wrap"><a class="btn btn-main" href="/api/receipts/${encodeURIComponent(r.id)}/file" download>Download</a>${r.whatsapp ? `<a class="btn btn-soft" href="${esc(r.whatsapp)}" target="_blank" rel="noopener">Send on WhatsApp</a>` : ''}</div>`);
-}
 
 // ---- The client pays from the app ----
 let payWays = null;
@@ -199,11 +191,11 @@ async function viewPayments(box) {
       <section class="card rows"><h2>Recorded today <b class="count">${d.taken.filter(p => p.status === 'ok').length}</b></h2>${d.taken.map(p => item(`${esc(p.customer_name)}, ${p.status === 'cancelled' ? `<s>${money(p.amount + p.tip)}</s>` : money(p.amount + p.tip)}`, `<span>${esc(p.service_name)}, ${esc(p.way)} ${esc(p.code)}</span><span>${esc(p.receipt)}, by ${esc(p.by_name)}${p.status === 'cancelled' ? `. Cancelled: ${esc(p.cancel_reason)}` : ''}</span>`, `<button type="button" class="btn btn-soft" data-receipt="${esc(p.id)}">Receipt</button>`)).join('') || '<p class="quiet">No payments today yet.</p>'}</section></div>
       <form class="card form" id="cashForm"><h2>Count the cash</h2><p class="quiet">Do this at the end of the day.</p>
         <label>Cash in the drawer this morning<input name="opening" type="number" inputmode="numeric" min="0" step="1" required value="${c.opening}"></label>
-        <dl class="sums"><div><dt>Cash received today</dt><dd>${money(c.in)}</dd></div><div><dt>Cash paid out today</dt><dd>${minus(c.out)}</dd></div><div class="end"><dt>There should be</dt><dd id="cashShould">${money(c.should)}</dd></div></dl>
+        <dl class="sums"><div><dt>Cash received today</dt><dd>${money(c.in)}</dd></div>${c.shop ? `<div><dt>Cash from the shop today</dt><dd>${money(c.shop)}</dd></div>` : ''}<div><dt>Cash paid out today</dt><dd>${minus(c.out)}</dd></div><div class="end"><dt>There should be</dt><dd id="cashShould">${money(c.should)}</dd></div></dl>
         <label>Cash you counted now<input name="counted" type="number" inputmode="numeric" min="0" step="1" required value="${c.counted ?? ''}"></label><label>Cash you leave for tomorrow<input name="left" type="number" inputmode="numeric" min="0" step="1" required value="${c.left ?? ''}"></label><label>Note, if any<input name="note" maxlength="200" value="${esc(c.note)}"></label>
         <p class="pay-sum" id="cashSay" aria-live="polite"></p><div class="feedback" aria-live="polite"></div><button type="submit" class="btn btn-main big">Save the count</button></form></div>`;
     const f = $('#cashForm'), draw = () => {
-      const should = Number(f.opening.value || 0) + c.in - c.out, diff = Number(f.counted.value) - should;
+      const should = Number(f.opening.value || 0) + c.in + c.shop - c.out, diff = Number(f.counted.value) - should;
       $('#cashShould').textContent = money(should);
       $('#cashSay').textContent = f.counted.value === '' ? '' : diff === 0 ? 'It matches exactly.' : diff > 0 ? `There is ${money(diff)} too much.` : `${money(-diff)} is missing.`;
     };

@@ -519,10 +519,7 @@ label.who input { width: 20px; min-height: 0; padding: 0; height: 20px; flex: no
 .mono { font-family: ui-monospace, Consolas, monospace; letter-spacing: .03em; }
 .how { padding: 16px; border-radius: 15px; background: var(--soft); }
 .how ol { margin: 0 0 12px; padding-left: 1.3em; line-height: 1.8; }
-.receipt { padding: 20px; border: 1.5px dashed var(--line); border-radius: 16px; text-align: center; }
-.receipt-top { display: grid; justify-items: center; gap: 6px; margin-bottom: 12px; }
-.receipt dl { margin: 0; text-align: left; } .receipt dl > div { display: flex; justify-content: space-between; gap: 14px; padding: 6px 0; } .receipt dt { color: var(--quiet); } .receipt dd { margin: 0; text-align: right; }
-.receipt p { margin-top: 10px; color: var(--p); font-weight: 600; } .receipt.void { opacity: .6; }
+.receipt { border: 1px solid var(--line); border-radius: 14px; overflow: hidden; } .receipt img { display: block; width: 100%; height: auto; }
 .receipt + .row { margin-top: 14px; } .row.wrap { flex-wrap: wrap; }
 .form label.rate { flex-direction: row !important; display: flex !important; text-align: left; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 0; }
 .rate.small { font-weight: 500; font-size: .95rem; }
@@ -553,6 +550,7 @@ label.who input { width: 20px; min-height: 0; padding: 0; height: 20px; flex: no
   body.postering > *:not(#poster) { display: none !important; }
   body.postering, body.postering #poster { position: static; height: auto; overflow: visible; background: #fff; padding: 0; }
   .poster-bar { display: none; }
+  #poster .receipt-print { width: 105mm; margin: 0 auto; box-shadow: none; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .sheet-a4 { width: 100%; min-height: 0; height: 270mm; padding: 6mm; }
   .poster-logo { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
@@ -627,3 +625,18 @@ label.who input { width: 20px; min-height: 0; padding: 0; height: 20px; flex: no
 .take-say { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; font-weight: 600; }
 .bk.take { background: var(--soft); border-radius: 14px; padding-left: 12px; padding-right: 12px; }
 .pill.new { background: var(--gold); color: #1d1608; }
+
+/* Clock of the work, receipts for print, shop */
+.timer { font-variant-numeric: tabular-nums; color: var(--p); white-space: nowrap; } .timer.late { color: var(--bad); }
+.receipt-print { display: block; width: min(420px, 92vw); height: auto; margin: 0 auto 30px; box-shadow: 0 10px 40px rgba(0, 0, 0, .2); }
+.sheet-row { margin: 14px 0; }
+.shop-num { display: grid; justify-items: end; gap: 6px; text-align: right; white-space: nowrap; }
+.tagx { padding: 2px 10px; border-radius: 99px; background: var(--soft); color: var(--p); font-size: .86rem; } .tagx.warn { background: #F8E8C8; color: #6b4a08; } .tagx.bad { background: #F7DDE2; color: var(--bad); }
+.sell-line { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; } .sell-line .bk-main { flex: 1 1 170px; } .sell-line .bk-main span { color: var(--quiet); font-size: .93rem; }
+.sell-amt { min-width: 92px; margin-left: auto; text-align: right; }
+.qty { display: flex; align-items: center; gap: 6px; } .qty b { min-width: 28px; text-align: center; font-size: 1.1rem; } .qty button { width: 44px; height: 44px; border: 1.5px solid var(--line); border-radius: 12px; background: #fff; color: var(--p); font: 600 1.3rem/1 inherit; } .qty button:disabled { opacity: .35; }
+.stock { padding: 14px 0; border-top: 1px solid var(--line); } .stock.gone { opacity: .6; } .stock .sums > div { padding: 5px 0; border: 0; } .stock .row { margin-top: 8px; }
+@media (max-width: 760px) { .shop-it.bk { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 12px; align-items: start; } .shop-it.bk > * { grid-area: auto; } .shop-it.bk .bk-act { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; width: auto; margin: 0; } }
+.form:has([name=role] option[value=reception]:checked) .does { display: none; }
+.shv, #shList { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.shv .rows > h2 { padding-top: 14px; }

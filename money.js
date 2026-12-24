@@ -19,7 +19,7 @@ const EXPENSE_KINDS = ['Rent', 'Products', 'Electricity', 'Water', 'Internet and
 const OPEN_DAYS = 7; // a finished month closes by itself after the 7th of the next month
 
 module.exports = function money(app, x) {
-  const { pool, requireAuth, requireDesk, requireAdmin, asyncRoute, cleanText, validDate, validTime, salonNow, makeId, push, deskIds, tellClient, waNumber, salon, csvCell } = x;
+  const { receiptSeal, qrOf, pool, requireAuth, requireDesk, requireAdmin, asyncRoute, cleanText, validDate, validTime, salonNow, makeId, push, deskIds, tellClient, waNumber, salon, csvCell } = x;
   const TZ = salon.timeZone.replace(/'/g, '');
   const local = c => `(${c} AT TIME ZONE '${TZ}')`;
   const kes = n => `${salon.currency} ${Number(n).toLocaleString('en-KE')}`;
@@ -149,7 +149,7 @@ module.exports = function money(app, x) {
   }
   async function sameCode(q, code, except = '') {
     if (!code) return false;
-    return (await q.query("SELECT 1 FROM payments WHERE code=$1 AND status<>'cancelled' AND kind<>'refund' AND id<>$2", [code, except])).rowCount > 0;
+    return (await q.query("SELECT 1 FROM payments WHERE code=$1 AND status<>'cancelled' AND kind<>'refund' AND id<>$2 UNION ALL SELECT 1 FROM shop_sales WHERE code=$1 AND status='ok'", [code, except])).rowCount > 0;
   }
   const reqKey = v => { const k = cleanText(v, 60); return /^[\w-]{8,60}$/.test(k) ? k : null; };
   const already = async (q, table, key) => key ? (await q.query(`SELECT * FROM ${table} WHERE req_key=$1`, [key])).rows[0] : null;
@@ -334,12 +334,13 @@ module.exports = function money(app, x) {
   async function cashDay(q, day) {
     const [r, last, now] = await inTurn([
       () => q.query(`SELECT (SELECT COALESCE(SUM(amount + tip),0)::int FROM payments WHERE day=$1 AND status='ok' AND method='cash') AS money_in,
+        (SELECT COALESCE(SUM(total),0)::int FROM shop_sales WHERE day=$1 AND status='ok' AND method='cash') AS shop,
         (SELECT COALESCE(SUM(amount),0)::int FROM expenses WHERE day=$1 AND NOT cancelled AND method='cash') AS spent,
         (SELECT COALESCE(SUM(amount),0)::int FROM payouts WHERE day=$1 AND NOT cancelled AND method='cash') AS paid_out`, [day]),
       () => q.query('SELECT left_in, day FROM cash_counts WHERE day < $1 ORDER BY day DESC LIMIT 1', [day]),
       () => q.query('SELECT * FROM cash_counts WHERE day=$1', [day])]);
-    const m = r.rows[0], c = now.rows[0], opening = c ? c.opening : last.rows[0]?.left_in ?? 0, should = opening + m.money_in - m.spent - m.paid_out;
-    return { day, opening, in: m.money_in, out: m.spent + m.paid_out, should, counted: c ? c.counted : null, left: c ? c.left_in : null, difference: c ? c.counted - should : null, by: c?.by_name || '', note: c?.note || '' };
+    const m = r.rows[0], c = now.rows[0], opening = c ? c.opening : last.rows[0]?.left_in ?? 0, should = opening + m.money_in + m.shop - m.spent - m.paid_out;
+    return { day, opening, in: m.money_in, shop: m.shop, out: m.spent + m.paid_out, should, counted: c ? c.counted : null, left: c ? c.left_in : null, difference: c ? c.counted - should : null, by: c?.by_name || '', note: c?.note || '' };
   }
   app.post('/api/desk/cash', requireDesk, route(async (req, res) => {
     const day = salonNow().today, opening = whole(req.body.opening), counted = whole(req.body.counted), left = whole(req.body.left);
@@ -595,7 +596,7 @@ module.exports = function money(app, x) {
 
   // ================= FILES =================
   const safe = s => String(s ?? '').normalize('NFC').replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/[\u2013\u2014]/g, '-').replace(/[^\x20-\x7e\xa1-\xff\n]/g, '?');
-  const num = n => Number(n).toLocaleString('en-KE');
+  const num = n => Number(n).toLocaleString('en-KE'), less = n => n ? '-' + num(n) : '0';
   async function brand() {
     const [s, icon] = await Promise.all([pool.query("SELECT key,value FROM salon_settings WHERE key IN ('salon_name','business_type','whatsapp')"), pool.query("SELECT data FROM brand_files WHERE key='icon-192'")]);
     const v = Object.fromEntries(s.rows.map(r => [r.key, r.value]));
@@ -603,16 +604,17 @@ module.exports = function money(app, x) {
   }
   const titleOf = r => r.kind === 'month' ? `Money record, ${monthName(monthOf(r.from))}` : r.kind === 'week' ? `Money record, week of ${shortDate(r.from)} to ${shortDate(r.to)}` : `Money record, ${dayName(r.from)} ${shortDate(r.from)}`;
   const fileOf = r => `money-${r.kind === 'month' ? monthOf(r.from) : r.kind === 'week' ? `week-${r.from}` : r.from}`;
-  function pdfReport(r, b, res) {
-    const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margins: { top: 34, bottom: 34, left: 34, right: 34 }, bufferPages: true, info: { Title: safe(titleOf(r)), Author: safe(b.name) } });
+  // The paper every report is written on: a head, tables that go over many pages, and a foot
+  function paper(res, b, title, file) {
+    const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margins: { top: 34, bottom: 34, left: 34, right: 34 }, bufferPages: true, info: { Title: safe(title), Author: safe(b.name) } });
     const L = 34, W = doc.page.width - 68, BOTTOM = doc.page.height - 50, G = '#0F4A3A';
     let y = 34;
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${fileOf(r)}.pdf"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${file}.pdf"`);
     doc.pipe(res);
     try { doc.image(b.icon, L, y, { width: 48 }); } catch {}
     doc.fillColor(G).font('Helvetica-Bold').fontSize(18).text(safe(b.name), L + 60, y + 3, { width: W - 60, lineBreak: false, ellipsis: true });
-    doc.fillColor('#222').font('Helvetica').fontSize(12).text(safe(titleOf(r)), L + 60, y + 27);
+    doc.fillColor('#222').font('Helvetica').fontSize(12).text(safe(title), L + 60, y + 27);
     y += 62;
     const text = (s, xx, w, o = {}) => { doc.font(o.bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(o.size || 8.5).fillColor(o.color || '#1b1b1b').text(safe(s), xx + 3, y + 4, { width: w - 6, align: o.right ? 'right' : 'left', height: 11, ellipsis: true, lineBreak: false }); };
     const page = () => { doc.addPage(); y = 34; };
@@ -633,11 +635,25 @@ module.exports = function money(app, x) {
       for (const x of rows) { if (y + 17 > BOTTOM) { page(); head(); } row(x.c, x); }
       y += 8;
     };
-    const T = r.totals, S = (c, o = {}) => ({ c, bold: true, fill: o.fill || '#E4EFEA' });
+    const room = n => { if (y + n > BOTTOM) page(); };
+    const end = (note, bad) => {
+      const n = doc.bufferedPageRange().count;
+      for (let i = 0; i < n; i++) {
+        doc.switchToPage(i); doc.page.margins.bottom = 0;
+        doc.font('Helvetica').fontSize(8).fillColor(bad ? '#B00020' : '#666').text(safe(`${note}   Page ${i + 1} of ${n}`), L, doc.page.height - 28, { width: W, align: 'center', lineBreak: false });
+      }
+      doc.end();
+    };
+    return { table, room, end, S: (c, o = {}) => ({ c, bold: true, fill: o.fill || '#E4EFEA' }) };
+  }
+  const madeOn = () => 'Made on ' + new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short', timeZone: salon.timeZone }).format(new Date());
+  function pdfReport(r, b, res) {
+    const { table, room, end, S } = paper(res, b, titleOf(r), fileOf(r));
+    const T = r.totals;
     // 1. The short answer
     table('Summary', [{ t: 'What', w: 5 }, { t: `Amount (${r.currency})`, w: 2, right: true }], [
       { c: ['Paid by clients for services', num(T.services)] }, { c: ['Tips for workers', num(T.tips)] }, S(['Total money in', num(T.in)]),
-      { c: ['Tips given to workers', '-' + num(T.tips)] }, { c: ['Expenses', '-' + num(T.expenses)] }, { c: ['Commission of workers', '-' + num(T.commission)] }, ...(r.month ? [{ c: ['Salaries', '-' + num(T.salaries)] }] : []), S([`${T.left < 0 ? 'Loss' : 'Profit'}${r.month ? '' : ', before salaries'}`, num(T.left)], { fill: '#F6E7C6' })]);
+      { c: ['Tips given to workers', less(T.tips)] }, { c: ['Expenses', less(T.expenses)] }, { c: ['Commission of workers', less(T.commission)] }, ...(r.month ? [{ c: ['Salaries', less(T.salaries)] }] : []), S([`${T.left < 0 ? 'Loss' : 'Profit'}${r.month ? '' : ', before salaries'}`, num(T.left)], { fill: '#F6E7C6' })]);
     table('Money in, by way of paying', [{ t: 'Way', w: 5 }, { t: `Amount (${r.currency})`, w: 2, right: true }], [...Object.entries(r.byWay).map(([k, v]) => ({ c: [k, num(v)] })), S(['Total', num(T.in)])]);
     // 2. Every client, with the total of each day
     const rows = [];
@@ -647,7 +663,7 @@ module.exports = function money(app, x) {
       if (r.kind !== 'day' && r.lines[i + 1]?.day !== l.day) rows.push(S(['', '', `Total ${l.weekday}`, `${d.clients} client${d.clients === 1 ? '' : 's'}`, '', '', '', '', '', '', num(d.services), num(d.tips), '']));
     });
     rows.push(S(['', '', 'TOTAL', `${T.clients} client${T.clients === 1 ? '' : 's'}`, '', '', '', '', '', '', num(T.services), num(T.tips), ''], { fill: '#F6E7C6' }));
-    if (y + 90 > BOTTOM) page();
+    room(90);
     table('Clients and services', [{ t: 'No', w: 1.1 }, { t: 'Day', w: 3.3 }, { t: 'Client', w: 3.8 }, { t: 'Service', w: 3.8 }, { t: 'Worker', w: 3.1 }, { t: 'Start', w: 1.5 }, { t: 'Finish', w: 1.6 }, { t: 'Paid with', w: 2.9 }, { t: 'M-Pesa code', w: 2.6 }, { t: 'Receipt', w: 1.9 }, { t: 'Paid', w: 1.9, right: true }, { t: 'Tip', w: 1.5, right: true }, { t: 'Note', w: 3.8 }], rows);
     const part = [{ t: 'Clients', w: 1.3, right: true }, { t: 'Paid for services', w: 2.2, right: true }, { t: 'Tips', w: 1.4, right: true }, { t: 'Expenses', w: 1.6, right: true }, { t: 'Commission', w: 1.7, right: true }, { t: 'Left', w: 1.6, right: true }], cells = d => [d.clients, num(d.services), num(d.tips), num(d.expenses), num(d.commission), num(d.left)], all = ['', num(T.services), num(T.tips), num(T.expenses), num(T.commission), num(T.left + T.salaries)];
     if (r.kind === 'month') table('Each week', [{ t: 'Week', w: 4 }, ...part], [...r.weeks.map(w => ({ c: [`${shortDate(w.from)} to ${shortDate(w.to)}`, ...cells(w)] })), S(['Whole month, before salaries', ...all])]);
@@ -657,12 +673,7 @@ module.exports = function money(app, x) {
       [...r.workers.map(w => ({ c: [w.name, w.jobs, num(w.commission), num(w.tips), num(w.salary), num(w.total), num(w.paidOut)] })), S(['Total', '', num(T.commission), num(T.workerTips), num(T.salaries), num(T.commission + T.workerTips + T.salaries), num(r.workers.reduce((a, w) => a + w.paidOut, 0))])]);
     if (r.cash.length) table('Cash counted', [{ t: 'Day', w: 2 }, { t: 'Should be', w: 1.6, right: true }, { t: 'Counted', w: 1.6, right: true }, { t: 'Difference', w: 1.6, right: true }, { t: 'By', w: 2.4 }, { t: 'Note', w: 4 }], r.cash.map(c => ({ c: [shortDate(c.day), num(c.should), num(c.counted), num(c.difference), c.by, c.note] })));
     if (r.cancelled.length) table('Cancelled records, not counted', [{ t: 'Day', w: 2 }, { t: 'What', w: 1.6 }, { t: 'Who or what for', w: 3.4 }, { t: 'Receipt', w: 1.4 }, { t: 'Amount', w: 1.6, right: true }, { t: 'Reason', w: 5 }], r.cancelled.map(c => ({ c: [shortDate(c.day), c.what, c.who, c.receipt, num(c.amount), c.reason] })));
-    const n = doc.bufferedPageRange().count, made = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short', timeZone: salon.timeZone }).format(new Date());
-    for (let i = 0; i < n; i++) {
-      doc.switchToPage(i); doc.page.margins.bottom = 0;
-      doc.font('Helvetica').fontSize(8).fillColor(r.agree ? '#666' : '#B00020').text(safe(`${r.closed ? 'Closed month, final record' : 'Made on ' + made}. ${r.agree ? 'All totals were counted twice and agree.' : 'WARNING: the totals do not agree.'}   Page ${i + 1} of ${n}`), L, doc.page.height - 28, { width: W, align: 'center', lineBreak: false });
-    }
-    doc.end();
+    end(`${r.closed ? 'Closed month, final record' : madeOn()}. ${r.agree ? 'All totals were counted twice and agree.' : 'WARNING: the totals do not agree.'}`, !r.agree);
   }
   app.get('/api/admin/money/file', requireAdmin, route(async (req, res) => {
     const r = await period(req.query);
@@ -687,27 +698,18 @@ module.exports = function money(app, x) {
     const b = await brand();
     const v = { id: p.id, no: receiptNo(p.receipt), business: b.name, businessPhone: b.phone, client: p.customer_name, service: p.service_name, worker: p.worker_name || '', day: `${dayName(p.day)} ${shortDate(p.day)}`, visit: `${shortDate(p.appointment_date)} at ${String(p.appointment_time).slice(0, 5)}`,
       price: p.price, amount: p.amount, tip: p.tip, way: METHODS[p.method], code: p.code, left: Math.max(0, p.price - p.paid_so_far), kind: p.kind, cancelled: p.status === 'cancelled', by: p.by_name, currency: salon.currency };
-    const line = `${v.business}\nReceipt ${v.no}\n${v.client}\n${v.service}\nPaid: ${kes(v.amount + v.tip)} (${v.way}${v.code ? ' ' + v.code : ''})\n${v.left ? `Left to pay: ${kes(v.left)}` : 'Fully paid'}\n${v.day}\nThank you!`;
-    if (['admin', 'reception'].includes(user.role) && p.phone) v.whatsapp = `https://wa.me/${waNumber(p.phone)}?text=${encodeURIComponent(line)}`;
-    return { v, b };
+    if (['admin', 'reception'].includes(user.role) && p.phone) v.whatsapp = `https://wa.me/${waNumber(p.phone)}`;
+    return v;
   }
-  app.get('/api/receipts/:id', requireAuth, route(async (req, res) => res.json((await receipt(cleanText(req.params.id, 30), req.user)).v)));
-  app.get('/api/receipts/:id/file', requireAuth, route(async (req, res) => {
-    const { v, b } = await receipt(cleanText(req.params.id, 30), req.user);
-    const doc = new PDFDocument({ size: 'A6', margin: 24, info: { Title: `Receipt ${v.no}` } }), W = doc.page.width - 48;
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="receipt-${v.no}.pdf"`);
-    doc.pipe(res);
-    try { doc.image(b.icon, doc.page.width / 2 - 28, 20, { width: 56 }); } catch {}
-    doc.font('Helvetica-Bold').fontSize(13).fillColor('#0F4A3A').text(safe(v.business), 24, 84, { width: W, align: 'center' });
-    doc.font('Helvetica').fontSize(8.5).fillColor('#444').text(safe(v.businessPhone), { width: W, align: 'center' });
-    doc.moveDown(.5).font('Helvetica-Bold').fontSize(11).fillColor(v.cancelled ? '#B00020' : '#222').text(`${v.cancelled ? 'CANCELLED ' : ''}${v.kind === 'refund' ? 'Money given back' : 'Receipt'} ${v.no}`, { width: W, align: 'center' });
-    doc.moveDown(.5);
-    const row = (k, t, bold) => { if (!t) return; const at = doc.y; doc.font('Helvetica').fontSize(9).fillColor('#666').text(k, 24, at, { width: 76 }); doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fillColor('#1b1b1b').text(safe(t), 100, at, { width: W - 76, align: 'right' }); doc.y = Math.max(doc.y, at + 11) + 3; };
-    row('Date', v.day); row('Client', v.client); row('Service', v.service); row('Worker', v.worker); row('Price', kes(v.price)); row(v.kind === 'refund' ? 'Given back' : v.kind === 'deposit' ? 'Deposit' : 'Paid', kes(Math.abs(v.amount)), true); if (v.tip) row('Tip', kes(v.tip)); row('Paid with', `${v.way}${v.code ? ' ' + v.code : ''}`); row('Left to pay', kes(v.left), true);
-    doc.moveDown(.6).font('Helvetica').fontSize(9).fillColor('#0F4A3A').text('Thank you!', 24, doc.y, { width: W, align: 'center' });
-    doc.end();
-  }));
+  // The code and square that anybody can scan to see the salon's own record
+  const stampOf = (req, no, id) => { const code = receiptSeal(no, id), url = `${req.protocol}://${req.get('host')}/r/${code}`; return { code, url, ...qrOf(url) }; };
+  app.get('/api/receipts/:id', requireAuth, route(async (req, res) => { const v = await receipt(cleanText(req.params.id, 30), req.user); res.json({ ...v, check: stampOf(req, v.no, v.id) }); }));
+  // What the check page shows: no phone number and no full name
+  const shortName = n => { const [a, ...z] = String(n || '').trim().split(/\s+/); return z.length ? `${a} ${z[z.length - 1][0]}.` : a; };
+  async function checkReceipt(no) {
+    const p = (await pool.query(`SELECT ${PAY_COLS}, (SELECT COALESCE(SUM(amount),0)::int FROM payments o WHERE o.booking_id=b.id AND o.status='ok' AND o.receipt <= p.receipt) AS paid_so_far FROM payments p JOIN bookings b ON b.id=p.booking_id WHERE p.receipt=$1`, [no])).rows[0];
+    return p && { id: p.id, no: receiptNo(p.receipt), day: `${dayName(p.day)} ${shortDate(p.day)}`, client: shortName(p.customer_name), what: p.service_name, label: p.kind === 'refund' ? 'Given back' : p.kind === 'deposit' ? 'Deposit' : 'Paid', amount: kes(Math.abs(p.amount) + p.tip), left: kes(Math.max(0, p.price - p.paid_so_far)), cancelled: p.status === 'cancelled' };
+  }
   // The payments of a client's own bookings
   const mineOf = async userId => (await pool.query("SELECT p.id, p.booking_id, p.receipt, p.kind, p.status, p.amount, p.tip, p.method, p.cancel_reason FROM payments p JOIN bookings b ON b.id=p.booking_id WHERE b.user_id=$1 AND NOT (p.status='cancelled' AND p.receipt IS NOT NULL) ORDER BY p.created_at", [userId])).rows.map(p => ({ ...p, receipt: p.receipt ? receiptNo(p.receipt) : '', way: METHODS[p.method] }));
   const hasMoney = async id => (await pool.query("SELECT 1 FROM payments WHERE booking_id=$1 LIMIT 1", [id])).rowCount > 0;
@@ -719,5 +721,6 @@ module.exports = function money(app, x) {
     const ready = last >= await firstMonth(pool) && !(await pool.query('SELECT 1 FROM closed_months WHERE month=$1', [last])).rowCount;
     res.json({ ...t, ...o, ready: ready ? monthName(last) : '' });
   }));
-  return { hooks, owed, setup, completed, beforeLeaving, mineOf, hasMoney, EXPENSE_KINDS, PAID, WAITING, startOf: async () => (await setupOf()).start, waitingCount: async () => (await pool.query(`SELECT (SELECT COUNT(*)::int FROM payments WHERE status='waiting') + (SELECT COUNT(*)::int FROM bookings b WHERE b.status='Confirmed' AND b.queue_state='serving' AND b.price > ${PAID} + ${WAITING}) AS n`)).rows[0].n };
+  const tools = { pool, requireDesk, requireAdmin, cleanText, validDate, validMonth, salonNow, makeId, push, waNumber, salon, csvCell, kes, whole, fail, addDays, monthOf, monthEnd, mondayOf, dayName, shortDate, monthName, change, route, inTurn, steady, mustBeOpen, setupOf, METHODS, MPESA, readWay, reqKey, sameCode, brand, paper, madeOn, stampOf, shortName, num, less };
+  return { tools, checkReceipt, hooks, owed, setup, completed, beforeLeaving, mineOf, hasMoney, EXPENSE_KINDS, PAID, WAITING, startOf: async () => (await setupOf()).start, waitingCount: async () => (await pool.query(`SELECT (SELECT COUNT(*)::int FROM payments WHERE status='waiting') + (SELECT COUNT(*)::int FROM bookings b WHERE b.status='Confirmed' AND b.queue_state='serving' AND b.price > ${PAID} + ${WAITING}) AS n`)).rows[0].n };
 };

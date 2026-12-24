@@ -6,7 +6,7 @@
 const NAV = {
   admin: [
     ['Every day', [['overview', 'Home', 'home'], ['bookings', 'Bookings', 'calendar'], ['queue', 'Queue', 'queue'], ['clients', 'Clients', 'person'], ['messages', 'Messages', 'chat']]],
-    ['Your business', [['money', 'Money', 'coins'], ['services', 'Services', 'list'], ['offers', 'Offers and news', 'tag'], ['staff', 'Staff', 'people'], ['gallery', 'Gallery', 'image'], ['reviews', 'Reviews', 'star']]],
+    ['Your business', [['money', 'Money', 'coins'], ['shop', 'Shop', 'bag'], ['services', 'Services', 'list'], ['offers', 'Offers and news', 'tag'], ['staff', 'Staff', 'people'], ['gallery', 'Gallery', 'image'], ['reviews', 'Reviews', 'star']]],
     ['Set up', [['settings', 'Settings', 'sliders'], ['profile', 'My profile', 'key']]]
   ],
   client: [
@@ -18,7 +18,7 @@ const NAV = {
     ['For yourself', [['book', 'Book a service', 'plus'], ['mybookings', 'My own bookings', 'calendar']]]
   ],
   reception: [
-    ['', [['queue', 'Queue', 'queue'], ['bookings', 'Bookings', 'calendar'], ['money', 'Payments', 'coins'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]]
+    ['', [['queue', 'Queue', 'queue'], ['bookings', 'Bookings', 'calendar'], ['money', 'Payments', 'coins'], ['shop', 'Shop', 'bag'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]]
   ]
 };
 const BOTTOM = {
@@ -28,15 +28,17 @@ const BOTTOM = {
   staff: ['work', 'orders', 'messages', 'profile', 'more']
 };
 const TITLES = {
-  money: 'Money', queue: 'Queue today', work: 'My work', orders: 'Bookings', join: 'Join the queue', bookings: 'Bookings', clients: 'Clients', messages: 'Messages', services: 'Services', staff: 'Staff', gallery: 'Gallery', reviews: 'Reviews',
+  shop: 'Shop', money: 'Money', queue: 'Queue today', work: 'My work', orders: 'Bookings', join: 'Join the queue', bookings: 'Bookings', clients: 'Clients', messages: 'Messages', services: 'Services', staff: 'Staff', gallery: 'Gallery', reviews: 'Reviews',
   settings: 'Settings', profile: 'My profile', book: 'Book a service', mybookings: 'My bookings', review: 'Reviews', offers: 'Offers and news', news: 'Offers and news'
 };
 let currentTab = '';
 let tabRun = 0;
 const badge = tab => ['messages', 'bookings', 'orders', 'news', 'money'].includes(tab) ? `<b class="badge hidden" data-badge="${tab}"></b>` : '';
 
+// An owner who also serves clients gets the worker pages too
+const navOf = () => user.role === 'admin' && user.serves ? [NAV.admin[0], ['Your own clients', [['work', 'My work', 'check'], ['orders', 'Take clients', 'plus']]], ...NAV.admin.slice(1)] : NAV[user.role] || NAV.client;
 function renderDashTabs() {
-  const groups = NAV[user.role] || NAV.client;
+  const groups = navOf();
   $('#dashTabs').innerHTML = groups.map(([title, items]) => `<div class="nav-group">${title ? `<p>${title}</p>` : ''}${items.map(([t, label, icon]) =>
     `<button type="button" class="dash-tab" data-tab="${t}">${ic(icon)}<span>${label}</span>${badge(t)}</button>`).join('')}</div>`).join('');
   const all = groups.flatMap(g => g[1]);
@@ -70,7 +72,7 @@ async function loadDashTab(tab) {
   const pages = {
     overview: renderOverview, bookings: renderAdminBookings, clients: renderClients, services: renderAdminServices, staff: renderStaff, reviews: renderAdminReviews,
     settings: renderSettings, messages: renderMessages, profile: renderProfile, home: renderClientHome, book: renderBook, mybookings: renderMyBookings,
-    review: renderClientReview, offers: renderAdminPosts, news: renderNews, queue: renderQueue, work: renderWork, orders: renderOrders, money: renderMoney, join: renderJoin, gallery: user.role === 'admin' ? renderAdminGallery : renderClientGallery
+    review: renderClientReview, offers: renderAdminPosts, news: renderNews, queue: renderQueue, work: renderWork, orders: renderOrders, shop: renderShop, money: renderMoney, join: renderJoin, gallery: user.role === 'admin' ? renderAdminGallery : renderClientGallery
   };
   markTab(tab);
   host.className = 'page page-' + tab + (['gallery', 'reviews', 'review', 'offers', 'news'].includes(tab) ? ' z-special' : '');
@@ -213,13 +215,13 @@ async function renderOverview(host) {
     <div class="two">
       <section class="card">
         <h2>Today</h2>
-        ${line.team.length ? `<p class="quiet at-work">At work now: ${atWork.length ? esc(atWork.map(w => w.name).join(', ')) : 'nobody has tapped "I am here" yet'}</p>` : ''}
+        ${line.team.length ? `<p class="quiet at-work">At work now: ${atWork.length ? atWork.map(w => esc(w.name) + (w.job ? `, with ${esc(w.job.client)} for ${timer(w.job.since, w.job.plan)}` : ', free')).join('. ') : 'nobody has tapped "I am here" yet'}</p>` : ''}
         ${today.length ? `<ol class="day-list">${today.map(b => `<li><time>${hhmm(b.appointment_time)}</time><div><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${duration(b.duration)}</span></div>${pill(b.status)}</li>`).join('')}</ol>` : '<p class="quiet">No appointments today.</p>'}
         ${next.length ? `<h3>Coming up</h3><ol class="day-list">${next.map(b => `<li><time>${hhmm(b.appointment_time)}</time><div><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${esc(dayWord(b.appointment_date))}</span></div></li>`).join('')}</ol>` : ''}
         <button type="button" class="btn btn-soft" data-goto="bookings">See all bookings</button>
       </section>
       <div class="stack">
-        <div id="moneySlot"></div>
+        <div id="moneySlot"></div><div id="shopSlot"></div>
         <section class="card z-special tint">
           <h2>Needs your answer</h2>
           ${ask.length ? ask.slice(0, 4).map(b => `<div class="ask"><div><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}</span></div>
@@ -230,6 +232,7 @@ async function renderOverview(host) {
       </div>
     </div>`;
   moneyCard($('#moneySlot')).catch(() => {});
+  shopCard($('#shopSlot')).catch(() => {});
   alertCard(host.querySelector('.alert-slot'), 'Know about new bookings and messages, even when the app is closed.');
   host.addEventListener('click', async e => {
     const b = e.target.closest('[data-set]'), c = e.target.closest('[data-chat]');
@@ -255,8 +258,10 @@ async function renderAdminBookings(host) {
   };
   if (!sets[bookingFilter]) bookingFilter = sets.ask[1].length ? 'ask' : sets.today[1].length ? 'today' : 'next';
   const passed = b => d(b) < t || (d(b) === t && hhmm(b.appointment_time) <= new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: config.timeZone }).format(new Date()));
+  // A worker with a client at that time can't be chosen
+  const busyFor = (w, b) => { const [a, z] = span(b); return rows.some(x => x.id !== b.id && live(x) && x.worker_id === w.id && d(x) === d(b) && span(x)[0] < z && a < span(x)[1]) || (d(b) === t && w.spans.some(([m, n]) => m < z && a < n && !(b.worker_id === w.id))); };
   // Who does the work: a small list on every booking that is still open
-  const whoPick = b => !live(b) ? (b.worker_name ? `<span>With ${esc(b.worker_name)}</span>` : '') : !team.length ? '' : `<label class="give"><span>${b.worker_asked ? 'Asked for' : 'Worker'}</span><select data-give="${esc(b.id)}"><option value="">No one yet</option>${team.map(w => `<option value="${esc(w.id)}" ${w.id === b.worker_id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}${b.worker_id && !team.some(w => w.id === b.worker_id) ? `<option value="${esc(b.worker_id)}" selected>${esc(b.worker_name || 'Old worker')}</option>` : ''}</select></label>`;
+  const whoPick = b => !live(b) ? (b.worker_name ? `<span>With ${esc(b.worker_name)}</span>` : '') : b.queue_state === 'serving' ? `<span>With ${esc(b.worker_name || 'a worker')} now</span>` : !team.length ? '' : `<label class="give"><span>${b.worker_asked ? 'Asked for' : 'Worker'}</span><select data-give="${esc(b.id)}"><option value="">No one yet</option>${team.map(w => `<option value="${esc(w.id)}" ${w.id === b.worker_id ? 'selected' : ''} ${w.id !== b.worker_id && busyFor(w, b) ? 'disabled' : ''}>${esc(w.name)}${w.id !== b.worker_id && busyFor(w, b) ? ', busy then' : ''}</option>`).join('')}${b.worker_id && !team.some(w => w.id === b.worker_id) ? `<option value="${esc(b.worker_id)}" selected>${esc(b.worker_name || 'Old worker')}</option>` : ''}</select></label>`;
   if (owner) $('#dashTools').innerHTML = `<a class="btn btn-line" href="/api/admin/bookings/export" download>Download list</a>`;
   host.innerHTML = `
     <div class="tools"><label class="find">${ic('search', 19)}<input id="bkFind" type="search" placeholder="Search a name, phone or service" aria-label="Search bookings"></label></div>
@@ -275,7 +280,7 @@ async function renderAdminBookings(host) {
     $$('#bkChips button').forEach(b => b.setAttribute('aria-pressed', !q && b.dataset.f === bookingFilter));
     $('#bkList').innerHTML = list.length ? list.map(b => {
       const s = shortDay(b.appointment_date);
-      const topay = b.price > b.paid && (live(b) || (b.status === 'Completed' && b.counted)), main = b.status === 'Requested' ? ['Confirmed', 'Confirm'] : b.status === 'Confirmed' && passed(b) && !topay && !b.queue_state ? ['Completed', 'Complete'] : null, payNow = topay && !main && (b.status === 'Completed' || passed(b));
+      const topay = b.price > b.paid && (live(b) || (b.status === 'Completed' && b.counted)), main = b.status === 'Requested' ? ['Confirmed', 'Confirm'] : b.status === 'Confirmed' && owner && passed(b) && !topay && !b.queue_state ? ['Completed', 'Complete'] : null, payNow = topay && !main && (b.status === 'Completed' || passed(b));
       return `<article class="bk">
         <div class="date"><span>${s.m}</span><strong>${s.n}</strong></div>
         <div class="bk-main"><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${priceText(b.price)}${b.full_price != null ? ` (offer, normally ${priceText(b.full_price)})` : ''}${b.paid ? `. Paid ${money(b.paid)}` : ''}</span><span>${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}${b.phone ? `, ${esc(b.phone)}` : ''}${b.walk_in ? ', walk-in' : ''}</span>${b.missed_before && live(b) ? `<span class="same">Did not come ${b.missed_before} time${b.missed_before > 1 ? 's' : ''} before</span>` : ''}${b.outside_hours && live(b) ? '<span class="same">Outside your opening hours</span>' : ''}${together(b)}${whoPick(b)}${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div>
@@ -425,7 +430,7 @@ async function renderStaff(host) {
     <div class="card rows">${people.map(p => {
       const names = String(p.staff_services || '').split(',').filter(Boolean).map(id => svc.find(x => x.id === id)?.name).filter(Boolean);
       const does = [...String(p.staff_categories || '').split(',').filter(Boolean), ...names];
-      return `<article class="cl">${avatarHtml(p.full_name || p.phone || p.email, '', 46)}<div class="bk-main"><strong>${esc(p.full_name || 'No name')}</strong><span>${esc(p.phone || p.email || '')}</span><span>${p.role === 'admin' ? 'Owner access, sees everything' : p.role === 'reception' ? 'Receptionist' : ''}${p.role !== 'staff' && does.length ? '. Also does ' : ''}${does.length ? esc(does.join(', ')) : p.role === 'staff' ? 'No services chosen yet' : ''}</span>${p.role === 'staff' || does.length ? `<span class="${p.on_duty ? 'on-duty' : ''}">${p.on_duty ? 'At work now' : 'Not at work'}</span>` : ''}</div>
+      return `<article class="cl">${avatarHtml(p.full_name || p.phone || p.email, '', 46)}<div class="bk-main"><strong>${esc(p.full_name || 'No name')}</strong><span>${esc(p.phone || p.email || '')}</span><span>${p.role === 'admin' ? 'Owner access, sees everything' : p.role === 'reception' ? 'Receptionist' : ''}${p.role === 'admin' && does.length ? '. Also does ' : ''}${p.role !== 'reception' && does.length ? esc(does.join(', ')) : p.role === 'staff' ? 'No services chosen yet' : ''}</span>${p.role === 'staff' || (p.role === 'admin' && does.length) ? `<span class="${p.on_duty ? 'on-duty' : ''}">${p.on_duty ? 'At work now' : 'Not at work'}</span>` : ''}</div>
       <div class="bk-act">${p.id === user.id ? `<span class="quiet">You</span><button type="button" class="btn btn-soft" data-edit="${esc(p.id)}">My services</button>` : `<button type="button" class="btn btn-soft" data-edit="${esc(p.id)}">Edit</button>${moreMenu(p.full_name, [`<button type="button" data-reset-code="${esc(p.id)}" data-name="${esc(p.full_name || p.phone || p.email)}">Reset password</button>`, `<button type="button" class="bad" data-demote="${esc(p.id)}">Remove from staff</button>`])}`}</div></article>`;
     }).join('')}</div>
     <p class="quiet">A worker or receptionist must first create an account in the app. Then add them here with their phone number. Set their commission and salary under Money, Worker pay.</p>`;
@@ -434,9 +439,9 @@ async function renderStaff(host) {
     const box = openSheet(me ? 'Services you do yourself' : p ? 'Edit' : role === 'reception' ? 'Add a receptionist' : 'Add a worker', `<form class="form">
       <label>Phone number or email they signed up with<input name="who" required value="${esc(p?.phone || p?.email || '')}" ${p ? 'readonly' : ''} placeholder="07XX XXX XXX"></label>
       <label class="${me ? 'hidden' : ''}">What can they open?<select name="role"><option value="staff">Worker, sees only their own work</option><option value="reception" ${role === 'reception' ? 'selected' : ''}>Receptionist, handles bookings, payments and the queue</option><option value="admin" ${p?.role === 'admin' ? 'selected' : ''}>Owner access, sees and changes everything</option></select></label>
-      <p class="quiet desk-note">A receptionist needs no services. Tick some only if they also serve clients.</p>
-      <fieldset><legend>${me ? 'Service groups' : 'Service groups they offer'}</legend><div class="checks">${categories.map(c => `<label><input type="checkbox" name="cat" value="${esc(c)}" ${c0.includes(c) ? 'checked' : ''}><span>${esc(c)}</span></label>`).join('')}</div></fieldset>
-      <details class="fold" ${s0.some(Boolean) ? 'open' : ''}><summary>Or choose single services</summary>${categories.map(c => `<p>${esc(c)}</p><div class="checks">${svc.filter(x => x.category === c).map(x => `<label><input type="checkbox" name="svc" value="${esc(x.id)}" ${s0.includes(x.id) ? 'checked' : ''}><span>${esc(x.name)}</span></label>`).join('')}</div>`).join('')}</details>
+      <p class="quiet desk-note">A receptionist handles bookings, payments and the shop. Only workers serve clients.</p>
+      <div class="does"><fieldset><legend>${me ? 'Service groups' : 'Service groups they offer'}</legend><div class="checks">${categories.map(c => `<label><input type="checkbox" name="cat" value="${esc(c)}" ${c0.includes(c) ? 'checked' : ''}><span>${esc(c)}</span></label>`).join('')}</div></fieldset>
+      <details class="fold" ${s0.some(Boolean) ? 'open' : ''}><summary>Or choose single services</summary>${categories.map(c => `<p>${esc(c)}</p><div class="checks">${svc.filter(x => x.category === c).map(x => `<label><input type="checkbox" name="svc" value="${esc(x.id)}" ${s0.includes(x.id) ? 'checked' : ''}><span>${esc(x.name)}</span></label>`).join('')}</div>`).join('')}</details></div>
       <button type="submit" class="btn btn-main big">Save</button></form>`);
     box.querySelector('form').addEventListener('submit', async e => {
       e.preventDefault();
@@ -674,18 +679,24 @@ function bookSheet(s, move = null) {
   const f = box.querySelector('form'), go = f.querySelector('[type=submit]'), here = () => f.isConnected;
   const label = () => { go.textContent = day && time ? `${move ? 'Move to' : 'Book'} ${dayWord(day)} at ${time}` : 'Choose a time'; busyNote(); };
   const name = () => workers.find(w => w.id === worker)?.name || '';
+  const mins = v => { const [h, m] = v.split(':').map(Number); return h * 60 + m; };
+  const isBusy = (w, d, v) => busy.some(b => b.worker === w && b.date === d && mins(v) < b.to && b.from < mins(v) + Number(s.duration));
+  const allTimes = () => { const x = days.find(a => a.date === day); return x ? [...x.slots, ...(x.extra || [])] : []; };
+  // Only workers who are free then can be chosen
+  const isFree = w => !day || (time ? !isBusy(w.id, day, time) : allTimes().some(v => !isBusy(w.id, day, v)));
   const busyNote = () => {
-    const [h, m] = (time || '0:0').split(':').map(Number), a = h * 60 + m;
-    $('#boBusy').textContent = worker && time && busy.some(b => b.worker === worker && b.date === day && a < b.to && b.from < a + Number(s.duration)) ? `${name()} already has someone at that time. You can still book and wait, or choose another time.` : '';
+    const off = move ? [] : workers.filter(w => !isFree(w)).map(w => w.name);
+    $('#boBusy').textContent = off.length ? `${off.join(', ')} ${off.length === 1 ? 'is' : 'are'} busy with another client ${time ? 'at this time' : dayWord(day) === 'Today' ? 'now' : 'on this day'}.` : '';
   };
   const drawWho = () => {
-    const el = $('#boWho');
+    const el = $('#boWho'), can = workers.filter(isFree);
+    if (!move && worker && !can.some(w => w.id === worker)) worker = '';
     el.classList.toggle('hidden', !workers.length);
-    if (workers.length) el.innerHTML = `<span class="lab">Who should serve you?</span><div class="chips scroll">${[{ id: '', name: 'Anyone' }, ...workers].map(w => `<button type="button" data-w="${esc(w.id)}" aria-pressed="${w.id === worker}">${esc(w.name)}${w.onDuty ? ' <i class="live-dot" title="At work now"></i>' : ''}</button>`).join('')}</div>`;
+    if (workers.length) el.innerHTML = `<span class="lab">Who should serve you?</span><div class="chips scroll">${[{ id: '', name: 'Anyone' }, ...can].map(w => `<button type="button" data-w="${esc(w.id)}" aria-pressed="${w.id === worker}">${esc(w.name)}${w.onDuty ? ' <i class="live-dot" title="At work now"></i>' : ''}</button>`).join('')}</div>`;
   };
   const pickDay = d => {
-    day = d; time = ''; label();
-    const x = days.find(a => a.date === d);
+    day = d; time = ''; drawWho(); label();
+    const all = days.find(a => a.date === d), open1 = l => (l || []).filter(v => !worker || !isBusy(worker, d, v)), x = { ...all, slots: open1(all.slots), extra: open1(all.extra) };
     f.querySelectorAll('[data-d]').forEach(b => b.setAttribute('aria-pressed', b.dataset.d === d));
     const w = dayWord(d);
     $('#boTimeLab').textContent = w === 'Today' ? 'Time today' : w === 'Tomorrow' ? 'Time tomorrow' : `Time on ${w}`;
@@ -700,8 +711,8 @@ function bookSheet(s, move = null) {
       const r = await api(`/api/availability/days?${move ? `booking=${encodeURIComponent(move.id)}` : `service=${encodeURIComponent(s.id)}`}`);
       if (!here()) return;
       workers = r.workers || []; busy = r.busy || [];
-      if (!workers.some(w => w.id === worker)) worker = '';
-      drawWho();
+      if (move) worker = r.mine || '';
+      else if (!workers.some(w => w.id === worker)) worker = '';
       days = r.days; open = r.openingTime;
       const any = d => d.slots.length + (d.extra || []).length;
       const first = days.find(d => d.slots.length) || days.find(any);
@@ -720,10 +731,10 @@ function bookSheet(s, move = null) {
   };
   f.addEventListener('click', e => {
     const d = e.target.closest('[data-d]'), x = e.target.closest('[data-t]'), w = e.target.closest('[data-w]');
-    if (w) { worker = w.dataset.w; drawWho(); busyNote(); }
+    if (w) { const was = time; worker = w.dataset.w; pickDay(day); if (was) f.querySelector(`[data-t="${was}"]`)?.click(); }
     if (e.target.id === 'boAgain') load();
     if (d) { $('#boNote').textContent = ''; pickDay(d.dataset.d); }
-    if (x) { time = x.dataset.t; f.querySelectorAll('[data-t]').forEach(b => b.setAttribute('aria-pressed', b === x)); feedback($('#boFb'), ''); label(); }
+    if (x) { time = x.dataset.t; drawWho(); f.querySelectorAll('[data-t]').forEach(b => b.setAttribute('aria-pressed', b === x)); feedback($('#boFb'), ''); label(); }
   });
   f.addEventListener('submit', async e => {
     e.preventDefault();

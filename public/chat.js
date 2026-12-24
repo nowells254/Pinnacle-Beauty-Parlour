@@ -65,7 +65,7 @@ function appCount(n) {
 async function checkUnread() {
   if (!user) { unreadSeen = pendingSeen = topaySeen = ordersSeen = null; appCount(0); return; }
   try {
-    const { count, news = 0, pending = 0, topay = 0, orders = 0, total = 0, role } = await api('/api/messages/unread-count');
+    const { count, news = 0, pending = 0, topay = 0, orders = 0, total = 0, role, serves } = await api('/api/messages/unread-count');
     if (!user) return;
     // The owner gave this person another position: show the right pages at once
     if (role && role !== user.role) {
@@ -76,9 +76,10 @@ async function checkUnread() {
       Sound.order();
       return toast(role === 'client' ? 'Your position changed. Please read your messages.' : `You are now ${{ staff: 'a worker', reception: 'the receptionist', admin: 'an owner' }[role]}. Please read your messages.`);
     }
+    if (serves !== undefined && !!user.serves !== serves) { user.serves = serves; renderDashTabs(); markTab(currentTab); }
     appCount(total);
     $$('[data-badge=orders]').forEach(b => { b.textContent = orders; b.classList.toggle('hidden', !orders); });
-    if (user.role === 'staff') {
+    if (user.serves) {
       // Rings for new work, and again every minute (three times) while nobody looks
       if (ordersSeen !== null && orders > ordersSeen) { Sound.order(); ringAt = Date.now(); rings = 0; toast(orders === 1 ? 'A new booking for you to see' : `${orders} new bookings to see`); }
       else if (orders && ordersSeen && currentTab !== 'orders' && rings < 3 && Date.now() - ringAt > 60000) { Sound.order(); ringAt = Date.now(); rings++; }

@@ -124,7 +124,7 @@ async function checkAuth() {
   try {
     const d = await api('/api/me');
     if (d.authenticated) {
-      user = { id: d.id, email: d.email || '', phone: d.phone || '', role: d.role, fullName: d.fullName || '', avatarUrl: d.avatarUrl || '' };
+      user = { id: d.id, email: d.email || '', phone: d.phone || '', role: d.role, fullName: d.fullName || '', avatarUrl: d.avatarUrl || '', serves: !!d.serves };
       keepCode();
     } else {
       user = null;
