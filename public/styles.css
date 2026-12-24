@@ -656,3 +656,21 @@ body[data-no~=confirm] :is([data-step=yes], [data-step=no], [data-step=missed], 
 #bottomNav { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
 body[data-no~=book] section:has(> .cats), body[data-no~=comment] :is(.gal-like, .gal-comment-btn) { display: none !important; }
 #shSizes button { border: 1.5px solid var(--line); }
+
+/* Cards, rewards, report, backups, scanner */
+.allergy { display: inline-block; width: fit-content; padding: 3px 10px; border-radius: 9px; background: #F7DDE2; color: #8B1A30; font-weight: 700; } .allergy.big { display: block; width: auto; margin: 0 0 14px; padding: 12px 14px; font-size: 1.05rem; }
+#sheet h3 { margin: 24px 0 10px; font-size: 1.1rem; } .cd-note { padding: 12px 0; border-top: 1px solid var(--line); } .cd-note p { margin: 0 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; } .cd-note small { color: var(--quiet); }
+.cd-photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 12px; margin-top: 12px; } .cd-photos figure { margin: 0; } .cd-photos button:not(.link) { display: block; width: 100%; padding: 0; border: 0; background: none; } .cd-photos img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 12px; } .cd-photos figcaption { margin-top: 5px; color: var(--quiet); font-size: .88rem; }
+.rw { display: grid; gap: 12px; justify-items: start; } .rw p, .rw h3 { margin: 0; } .rw-one { display: grid; width: 100%; padding: 12px 16px; border-left: 4px solid var(--gold); border-radius: 10px; background: var(--soft); } .rw-one strong { font-size: 1.2rem; }
+.rw-dots { display: flex; flex-wrap: wrap; gap: 8px; } .rw-dots i { width: 26px; height: 26px; border: 2px solid var(--gold); border-radius: 50%; } .rw-dots i.on { background: var(--gold); } .rw-friend { display: grid; gap: 8px; justify-items: start; width: 100%; padding-top: 14px; border-top: 1px solid var(--line); }
+.rw-code, .bk-key { margin: 0; padding: 9px 14px; border: 1.5px dashed var(--gold); border-radius: 10px; font: 700 1.1rem/1.5 ui-monospace, monospace; letter-spacing: .06em; overflow-wrap: anywhere; user-select: all; } .bk-key { margin-bottom: 12px; } .bk-key.hidden { display: none; }
+.gift { padding: 12px 14px; border-radius: 12px; background: var(--soft); flex-wrap: wrap; } .wr > .row { justify-content: space-between; } .wr-star { display: flex; align-items: center; gap: 6px; font-weight: 600; } .wr .strip { margin: 12px 0; box-shadow: none; padding: 0; }
+.bubble [data-again] { display: block; margin: 9px 0 4px; }
+.with-scan { display: flex; align-items: end; gap: 10px; } .with-scan label { flex: 1; min-width: 0; }
+#scanBox { position: fixed; inset: 0; z-index: 400; display: grid; place-items: center; padding: 14px; background: rgba(8, 20, 16, .82); } .scan-in { display: grid; gap: 12px; width: min(560px, 100%); padding: 18px; border-radius: 20px; background: #fff; } .scan-in h2, .scan-in p { margin: 0; } .scan-in > .row { justify-content: space-between; flex-wrap: nowrap; } .scan-in form input { flex: 1; min-width: 0; min-height: 48px; padding: 0 14px; border: 1.5px solid var(--line); border-radius: 12px; font: inherit; }
+.scan-view { position: relative; overflow: hidden; border-radius: 14px; background: #10201b; aspect-ratio: 4 / 3; } .scan-view video { width: 100%; height: 100%; object-fit: cover; } .scan-view i { position: absolute; inset: 28% 10%; border: 3px solid #fff; border-radius: 14px; box-shadow: 0 0 0 200px rgba(0, 0, 0, .28); }
+body[data-no~=sell] [data-z=sell] { display: none; }
+.allergy, .bk-main .allergy { color: #8B1A30; font-weight: 700; }
+.wr .strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 16px; } .wr .strip > div { display: grid; gap: 2px; align-content: start; min-width: 0; padding: 0; border: 0; } .wr .strip strong { font-size: 1.35rem; } .wr .strip small { color: var(--quiet); } .wr .strip .loss strong { color: #8B1A30; }
+.bk-table { width: 100%; border-collapse: collapse; } .bk-table th, .bk-table td { padding: 8px 4px; border-bottom: 1px solid var(--line); text-align: left; } .bk-table .n { text-align: right; }
+#sheet .chosen + .stack { margin-top: 16px; } #sheet .tickbox { display: flex; align-items: start; gap: 10px; margin-top: 14px; }

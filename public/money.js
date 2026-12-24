@@ -23,9 +23,11 @@ const wayPick = (ways, first) => `<div class="checks way-pick">${ways.map((w, i)
 // ---- Taking a payment at the desk ----
 async function paySheet(b, done) {
   let d;
-  try { d = await api('/api/desk/money'); } catch (e) { return toast(e.message); }
+  let gifts = [];
+  try { [d, gifts] = await Promise.all([api('/api/desk/money'), b.status === 'Completed' || b.finished_at ? [] : api(`/api/desk/bookings/${encodeURIComponent(b.id)}/rewards`).catch(() => [])]); } catch (e) { return toast(e.message); }
   const left = b.price - b.paid, owner = user.role === 'admin';
   const box = openSheet('Confirm payment', `<form class="form"><div class="chosen"><strong>${esc(b.customer_name)}: ${esc(b.service_name)}</strong><span>Price ${money(b.price)}${b.paid ? `, already paid ${money(b.paid)}` : ''}</span><span>Left to pay: <b>${money(left)}</b></span></div>
+    ${gifts.map(g => `<div class="duty gift"><span class="bk-main"><strong>This client has a reward: ${esc(g.worth)}</strong><span>${esc(g.why)}</span></span><button type="button" class="btn btn-main" data-gift="${esc(g.id)}">Use it, - ${money(g.off)}</button></div>`).join('')}
     <div class="${owner ? 'pair' : ''}">${owner ? `<label>Amount paid (${esc(config.currency)})<input name="amount" type="number" inputmode="numeric" min="0" step="1" max="${left}" value="${left}"></label>` : `<input name="amount" type="hidden" value="${left}">`}
     <label>Tip for the worker, if any<input name="tip" type="number" inputmode="numeric" min="0" step="1" placeholder="0"></label></div>
     <fieldset><legend>How did they pay?</legend>${wayPick(d.ways)}</fieldset>
@@ -50,6 +52,17 @@ async function paySheet(b, done) {
     closeSheet(); toast(r.finished ? `Paid and completed. Receipt ${r.receipt}.` : `Paid. Receipt ${r.receipt}.`); done?.(); checkUnread(); receiptSheet(r.id);
   });
   f.querySelector('[data-price]')?.addEventListener('click', () => visitSheet(b, done, true));
+  f.addEventListener('click', async e => {
+    const g = e.target.closest('[data-gift]');
+    if (!g) return;
+    g.disabled = true;
+    try {
+      const r = await send(`/api/desk/bookings/${encodeURIComponent(b.id)}/reward`, { reward: g.dataset.gift });
+      done?.();
+      if (r.finished || r.price <= r.paid) { closeSheet(); return toast(r.finished ? 'Reward used. Nothing is left to pay, the visit is finished.' : 'Reward used. Nothing is left to pay.'); }
+      toast('Reward used'); paySheet({ ...b, price: r.price, paid: r.paid }, done);
+    } catch (x) { toast(x.message); g.disabled = false; }
+  });
 }
 
 // ---- The client pays from the app ----
@@ -107,7 +120,7 @@ function refundSheet(b, done) {
 // ================= THE MONEY PAGE =================
 let moneyView = 'record', moneyAt = { kind: 'day', at: '' };
 async function renderMoney(host) {
-  const owner = user.role === 'admin', all = { record: ['Record', viewRecord, 'money'], pay: ['Payments', viewPayments, 'pay'], spend: ['Expenses', viewExpenses, 'expenses'], workers: ['Worker pay', viewWorkers], months: ['Months', viewMonths], ways: ['Ways to pay', viewWays] };
+  const owner = user.role === 'admin', all = { record: ['Record', viewRecord, 'money'], pay: ['Payments', viewPayments, 'pay'], spend: ['Expenses', viewExpenses, 'expenses'], report: ['Worker report', viewReport, 'report'], workers: ['Worker pay', viewWorkers], months: ['Months', viewMonths], ways: ['Ways to pay', viewWays] };
   // Others see only the parts that the owner switched on
   const views = owner ? all : Object.fromEntries(Object.entries(all).filter(([, v]) => v[2] && can(v[2])));
   if (!views[moneyView]) moneyView = Object.keys(views)[0];

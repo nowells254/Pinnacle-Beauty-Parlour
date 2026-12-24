@@ -199,7 +199,7 @@ async function renderMessages(host) {
         const first = !!head || prev !== m.from_user_id;
         day = dl; prev = m.from_user_id;
         const isNew = known && !known.has(m.id);
-        return `${head}<div class="msg ${mine ? 'mine' : 'theirs'} ${first ? 'first' : ''} ${isNew ? 'new' : ''}"><div class="bubble"><span class="txt">${esc(m.body)}</span><span class="when">${clockTime(m.created_at)}${mine ? TICK(m.read) : ''}</span></div></div>`;
+        return `${head}<div class="msg ${mine ? 'mine' : 'theirs'} ${first ? 'first' : ''} ${isNew ? 'new' : ''}"><div class="bubble"><span class="txt">${esc(m.body)}</span>${!mine && String(m.action || '').startsWith('book:') ? `<button type="button" class="btn btn-main" data-again="${esc(m.action.slice(5))}">Book now</button>` : ''}<span class="when">${clockTime(m.created_at)}${mine ? TICK(m.read) : ''}</span></div></div>`;
       }).join('') : `<div class="day"><span>${isAdmin ? 'No messages yet' : 'Say hello. We are happy to help.'}</span></div>`;
       sig = newSig;
       typingNow = false; clearInterval(popper);

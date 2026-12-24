@@ -315,7 +315,7 @@ module.exports = function money(app, x) {
 
   // ---- Lists for the desk ----
   const PAY_COLS = `p.id, p.receipt, p.kind, p.status, p.amount, p.tip, p.method, p.code, p.day, p.note, p.by_name, p.cancel_reason, p.cancelled_by, p.created_at, p.booking_id,
-    b.customer_name, b.service_name, b.appointment_date, b.appointment_time, b.status AS visit_status, b.price`;
+    b.customer_name, b.service_name, b.appointment_date, b.appointment_time, b.status AS visit_status, b.price, b.reward_off`;
   app.get('/api/desk/money', need('pay'), route(async (req, res) => {
     const today = salonNow().today, { start, ways } = await setupOf();
     const [waiting, taken, unpaid, lost, cash, due] = await Promise.all([
@@ -705,7 +705,7 @@ module.exports = function money(app, x) {
     const open = mine || allowed(user, 'phones');
     const b = await brand();
     const v = { id: p.id, no: receiptNo(p.receipt), business: b.name, businessPhone: b.phone, client: p.customer_name, clientPhone: open ? p.phone || '' : hidePhone(p.phone), service: p.service_name, worker: p.worker_name || '', day: `${dayName(p.day)} ${shortDate(p.day)}`, visit: `${shortDate(p.appointment_date)} at ${String(p.appointment_time).slice(0, 5)}`,
-      price: p.price, amount: p.amount, tip: p.tip, way: METHODS[p.method], code: p.code, left: Math.max(0, p.price - p.paid_so_far), kind: p.kind, cancelled: p.status === 'cancelled', by: p.by_name, currency: salon.currency };
+      price: p.price + p.reward_off, discount: p.reward_off, amount: p.amount, tip: p.tip, way: METHODS[p.method], code: p.code, left: Math.max(0, p.price - p.paid_so_far), kind: p.kind, cancelled: p.status === 'cancelled', by: p.by_name, currency: salon.currency };
     if (desk && open && p.phone) v.whatsapp = `https://wa.me/${waNumber(p.phone)}`;
     return v;
   }
@@ -729,6 +729,6 @@ module.exports = function money(app, x) {
     const ready = last >= await firstMonth(pool) && !(await pool.query('SELECT 1 FROM closed_months WHERE month=$1', [last])).rowCount;
     res.json({ ...t, ...o, ready: ready ? monthName(last) : '' });
   }));
-  const tools = { need, allowed, hidePhone, pool, requireDesk, requireAdmin, cleanText, validDate, validMonth, salonNow, makeId, push, waNumber, salon, csvCell, kes, whole, fail, addDays, monthOf, monthEnd, mondayOf, dayName, shortDate, monthName, change, route, inTurn, steady, mustBeOpen, setupOf, METHODS, MPESA, readWay, reqKey, sameCode, brand, paper, madeOn, stampOf, shortName, num, less };
+  const tools = { syncEarnings, visit, hooks, need, allowed, hidePhone, pool, requireDesk, requireAdmin, cleanText, validDate, validMonth, salonNow, makeId, push, waNumber, salon, csvCell, kes, whole, fail, addDays, monthOf, monthEnd, mondayOf, dayName, shortDate, monthName, change, route, inTurn, steady, mustBeOpen, setupOf, METHODS, MPESA, readWay, reqKey, sameCode, brand, paper, madeOn, stampOf, shortName, num, less };
   return { tools, checkReceipt, hooks, owed, setup, completed, beforeLeaving, mineOf, hasMoney, EXPENSE_KINDS, PAID, WAITING, startOf: async () => (await setupOf()).start, waitingCount: async () => (await pool.query(`SELECT (SELECT COUNT(*)::int FROM payments WHERE status='waiting') + (SELECT COUNT(*)::int FROM bookings b WHERE b.status='Confirmed' AND b.queue_state='serving' AND b.price > ${PAID} + ${WAITING}) AS n`)).rows[0].n };
 };

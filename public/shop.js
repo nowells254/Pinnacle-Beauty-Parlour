@@ -30,7 +30,7 @@ async function shopItems(box, owner) {
   if (can('items')) $('#dashTools').innerHTML = '<button type="button" class="btn btn-main" id="shAdd">Add a new item</button>';
   const sets = { all: ['All', () => true], out: ['Out of stock', i => i.state === 'out'], low: ['Low', i => i.state === 'low'], exp: ['Expiring', i => i.soon || i.expired] };
   if (!sets[shopFilter]) shopFilter = 'all';
-  box.innerHTML = `<div class="tools"><label class="find">${ic('search', 19)}<input id="shFind" type="search" placeholder="Search a name, a group or the sticker number" aria-label="Search items"></label></div><div class="chips" id="shSets"></div><div id="shList"></div>`;
+  box.innerHTML = `<div class="tools"><label class="find">${ic('search', 19)}<input id="shFind" type="search" placeholder="Search a name, a group or the sticker number" aria-label="Search items"></label><button type="button" class="btn btn-soft" id="shScan">${ic('scan', 20)}Scan</button></div><div class="chips" id="shSets"></div><div id="shList"></div>`;
   const draw = () => {
     const q = $('#shFind').value.trim().toLowerCase(), list = d.items.filter(i => q ? q.split(/\s+/).every(w => `${i.full} ${i.group} ${i.code}`.toLowerCase().includes(w)) : sets[shopFilter][1](i));
     $('#shSets').innerHTML = Object.entries(sets).map(([k, [n, f]]) => `<button type="button" data-f="${k}" aria-pressed="${!q && k === shopFilter}">${n} <b>${d.items.filter(f).length}</b></button>`).join('');
@@ -42,6 +42,17 @@ async function shopItems(box, owner) {
   draw();
   $('#shFind').addEventListener('input', draw);
   $('#shAdd')?.addEventListener('click', () => itemForm(d, null, load));
+  // What to do with a scanned sticker
+  const found = async code => {
+    if (!code) return;
+    const i = d.items.find(x => x.code && sameBar(x.code) === sameBar(code));
+    if (!i) return can('items') ? (confirm(`No item has the number ${code} yet. Record it as a new item now?`) && itemForm(d, null, load, code)) : toast('No item has this number. Search it by name.');
+    if (can('sell') && !can('stock')) return i.left ? sellSheet(d, i, load) : toast(`${i.full} is out of stock`);
+    openSheet(i.full, `<div class="chosen"><strong>${money(i.price)}</strong><span>${pcs(i.left)} to sell</span></div><div class="stack">${can('sell') ? `<button type="button" class="btn btn-main big" data-z="sell" ${i.left ? '' : 'disabled'}>Sold</button>` : ''}${can('stock') ? '<button type="button" class="btn btn-soft big" data-z="add">Add stock</button>' : ''}<button type="button" class="btn btn-line big" data-z="see">See the stock</button></div>`).onclick = e => { const z = e.target.closest('[data-z]')?.dataset.z; if (z === 'sell') sellSheet(d, i, load); if (z === 'add') stockForm(i, load); if (z === 'see') stockSheet(d, i, owner, load); };
+  };
+  $('#shScan').addEventListener('click', async () => found(await Scan.open()));
+  // A hand scanner types the number and presses Enter
+  $('#shFind').addEventListener('keydown', e => { const v = e.target.value.trim(); if (e.key === 'Enter' && v && d.items.some(x => x.code && sameBar(x.code) === sameBar(v))) { e.preventDefault(); e.target.value = ''; draw(); found(v); } });
   box.addEventListener('click', e => {
     const f = e.target.closest('[data-f]'), a = e.target.closest('[data-a]');
     if (f) { shopFilter = f.dataset.f; $('#shFind').value = ''; draw(); }
@@ -54,7 +65,7 @@ async function shopItems(box, owner) {
 // ---- Selling: the price is only shown, never typed ----
 function sellSheet(d, first, done) {
   const lines = [{ i: first, qty: 1 }];
-  const box = openSheet('Sell', `<form class="form"><div id="slLines"></div><label id="slMore">Add another item<select name="more"></select></label>
+  const box = openSheet('Sell', `<form class="form"><div id="slLines"></div><div class="with-scan"><label id="slMore">Add another item<select name="more"></select></label><button type="button" class="btn btn-line" data-scan>${ic('scan', 20)}Scan</button></div>
     <p class="pay-sum" id="slSum" aria-live="polite"></p><fieldset><legend>How did they pay?</legend>${wayPick(d.ways)}</fieldset>
     <label class="code-row">M-Pesa code from the SMS<input name="code" autocomplete="off" autocapitalize="characters" maxlength="14" placeholder="TLO4XY12AB"></label>
     <div class="pair"><label>Buyer's name, if they give it<input name="buyer" maxlength="100" autocomplete="off"></label><label>Phone, to send the receipt<input name="tel" type="tel" maxlength="20" autocomplete="off" placeholder="07XX XXX XXX"></label></div>
@@ -71,6 +82,15 @@ function sellSheet(d, first, done) {
   };
   draw();
   f.addEventListener('change', e => { if (e.target.name === 'more' && e.target.value) lines.push({ i: d.items.find(i => i.id === e.target.value), qty: 1 }); draw(); });
+  f.addEventListener('click', async e => {
+    if (!e.target.closest('[data-scan]')) return;
+    const code = await Scan.open('Scan the next item'), i = code && d.items.find(x => x.code && sameBar(x.code) === sameBar(code)), l = lines.find(x => x.i === i);
+    if (!code) return;
+    if (!i) return toast('No item has this number');
+    if (!i.left || (l && l.qty >= i.left)) return toast(`No more ${i.full} in stock`);
+    if (l) l.qty++; else lines.push({ i, qty: 1 });
+    draw();
+  });
   f.addEventListener('click', e => {
     const b = e.target.closest('[data-q]');
     if (!b) return;
@@ -115,14 +135,15 @@ const qtyField = '<label>How many pieces<input name="qty" type="number" inputmod
 const FB = '<div class="feedback" aria-live="polite"></div>';
 const stockBody = f => ({ qty: f.qty && Number(f.qty.value), cost: f.cost.value === '' ? 0 : Number(f.cost.value), made: f.made.value, expires: f.expires.value });
 
-function itemForm(d, i, done) {
+function itemForm(d, i, done, code = '') {
   const groups = [...new Set([...d.items.map(x => x.group), ...Object.keys(SHOP_LIST)])];
   const f = openSheet(i ? 'Change the item' : 'Add a new item', `<form class="form"><div class="pick-item"><label>Name on the sticker<input name="name" required minlength="2" maxlength="80" autocomplete="off" value="${esc(i?.name || '')}" ${i ? '' : 'role="combobox" aria-expanded="false" aria-controls="shPick" aria-autocomplete="list" placeholder="Type a name, or tap to choose from the list"'}></label>${i ? '' : '<div id="shPick" class="pick-list hidden" role="listbox" aria-label="Items"></div>'}</div>
     <div class="pair"><label>Group<input name="group" required maxlength="40" list="shGroups" autocomplete="off" value="${esc(i?.group || '')}"><datalist id="shGroups">${groups.map(g => `<option value="${esc(g)}">`).join('')}</datalist></label><label>Size or type, if any<input name="size" maxlength="30" autocomplete="off" value="${esc(i?.size || '')}" placeholder="M, 250 ml"></label></div><div class="chips hidden" id="shSizes" aria-label="Sizes"></div>
     <div class="pair"><label>Selling price (${cur()})<input name="price" type="number" inputmode="numeric" min="1" step="1" required value="${i?.price || ''}"></label>${i ? '' : costField()}</div>
     ${i ? '' : qtyField + stockFields()}
-    <div class="pair"><label>Sticker number, if any<input name="code" maxlength="40" autocomplete="off" value="${esc(i?.code || '')}"></label><label>Warn me when this many are left<input name="low" type="number" inputmode="numeric" min="0" step="1" required value="${i?.low ?? 2}"></label></div>
+    <div class="pair"><label>Sticker number, if any<span class="pw"><input name="code" maxlength="40" autocomplete="off" value="${esc(i?.code || code)}"><button type="button" class="eye" data-scan>Scan</button></span></label><label>Warn me when this many are left<input name="low" type="number" inputmode="numeric" min="0" step="1" required value="${i?.low ?? 2}"></label></div>
     ${i ? '' : `<p class="quiet">Recorded today, ${shopDay(todayLocal())}.</p>`}${FB}<button type="submit" class="btn btn-main big">Save</button>${i ? '' : '<button type="submit" class="btn btn-soft big" data-more>Save and add another</button>'}</form>`).querySelector('form');
+  f.querySelector('[data-scan]').addEventListener('click', async () => { const v = await Scan.open(); if (v) f.code.value = v; });
   let again = false;
   f.addEventListener('click', e => { if (e.target.closest('[type=submit]')) again = e.target.matches('[data-more]'); });
   if (!i) pickItem(f, d, done);

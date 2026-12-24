@@ -7,7 +7,7 @@
 const localPhone = v => { const m = String(v || '').replace(/[\s()-]/g, '').match(/^(?:\+?254|0)(\d{3})(\d{3})(\d{3})$/); return m ? `0${m[1]} ${m[2]} ${m[3]}` : String(v || ''); };
 const Receipt = {
   title: r => r.kind === 'refund' ? 'Money given back' : 'Receipt',
-  rows: r => [['Date', r.day], ['Client', r.client], ['Phone', localPhone(r.clientPhone)], ['Service', r.service], ['Worker', r.worker], ['Price', r.kind !== 'shop' && money(r.price)], ['Tip', r.tip && money(r.tip)], ['Paid with', `${r.way} ${r.code}`.trim()], ['Served by', r.kind === 'shop' && r.by]].filter(x => x[1]),
+  rows: r => [['Date', r.day], ['Client', r.client], ['Phone', localPhone(r.clientPhone)], ['Service', r.service], ['Worker', r.worker], ['Price', r.kind !== 'shop' && money(r.price)], ['Reward', r.discount && `- ${money(r.discount)}`], ['Tip', r.tip && money(r.tip)], ['Paid with', `${r.way} ${r.code}`.trim()], ['Served by', r.kind === 'shop' && r.by]].filter(x => x[1]),
   sum: r => [r.kind === 'refund' ? 'Given back' : r.kind === 'deposit' ? 'Deposit paid' : 'Paid', money(Math.abs(r.amount))],
   stamp: r => r.cancelled ? 'CANCELLED' : r.kind === 'refund' ? 'GIVEN BACK' : r.left ? 'PART PAID' : 'PAID IN FULL',
   picture: src => new Promise(done => { const i = new Image(); i.onload = () => done(i); i.onerror = () => done(null); i.src = src; }),

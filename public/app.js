@@ -354,10 +354,12 @@ function bindEvents() {
           fullName: e.target.fullName.value,
           email: e.target.email.value,
           phone: e.target.phone.value,
-          password: e.target.password.value
+          password: e.target.password.value,
+          friend: config.friends ? e.target.friend.value : ''
         })
       });
       e.target.reset();
+      friendLink.clear();
       await signedIn(d);
       showCode(d.recoveryCode, true);
     } catch (err) { feedback(fb, err.message, true); }
@@ -471,6 +473,9 @@ async function loadPublic() {
   services = svc;
   config = { ...config, ...cfg };
   applyBranding();
+  $('#friendRow').classList.toggle('hidden', !config.friends);
+  $('#signupForm [name=friend]').value = friendLink.get();
+  if (friendLink.here && config.friends && !user) switchAuthTab('signup');
   renderServices();
   loadGalleryPublic();
   loadReviewsPublic();

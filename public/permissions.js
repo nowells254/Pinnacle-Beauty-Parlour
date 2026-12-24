@@ -17,7 +17,7 @@ async function renderPermissions(box) {
         const need = p.locked && d.list.find(x => x.key === p.needs);
         return `<div class="duty perm ${need ? 'locked' : ''}"><span class="bk-main"><strong>${esc(p.label)}</strong>${need ? `<span>First switch on "${esc(need.label)}".</span>` : p.note ? `<span>${esc(p.note)}</span>` : ''}${p.changed ? '<span class="same">Changed by you</span>' : ''}</span><button type="button" class="switch" role="switch" aria-checked="${p.set && !need}" aria-label="${esc(p.label)}" data-key="${esc(p.key)}" ${need ? 'disabled' : ''}><i></i></button></div>`;
       }).join('')}</section>`).join('')}
-      ${d.role === 'client' ? '' : '<section class="card"><h2>Only you, always</h2><p class="quiet">Adding and removing staff, these permissions, salaries and commission, giving money back, cancelling records, closing months, ways to pay, reset codes and deleting bookings.</p></section>'}`;
+      ${d.role === 'client' ? '' : '<section class="card"><h2>Only you, always</h2><p class="quiet">Adding and removing staff, these permissions, backups, reward rules, salaries and commission, giving money back, cancelling records, closing months, ways to pay, reset codes and deleting bookings.</p></section>'}`;
   };
   await load();
   const save = async body => {
@@ -38,14 +38,15 @@ async function renderPermissions(box) {
 // Settings has two parts
 let settingsView = 'business';
 async function renderSettings(host) {
-  host.innerHTML = '<div class="chips" id="stChips"><button type="button" data-st="business">Your business</button><button type="button" data-st="permissions">Permissions</button></div><div class="st"></div>';
+  const parts = { business: ['Your business', renderBusiness], permissions: ['Permissions', renderPermissions], care: ['Rewards and reminders', renderCare], backups: ['Backups', renderBackups] };
+  host.innerHTML = `<div class="chips" id="stChips">${Object.entries(parts).map(([k, v]) => `<button type="button" data-st="${k}">${v[0]}</button>`).join('')}</div><div class="st"></div>`;
   const show = async k => {
     if (settingsView === 'business' && k !== 'business') applyTheme(config);
     settingsView = k;
     host.querySelectorAll('[data-st]').forEach(b => b.setAttribute('aria-pressed', b.dataset.st === k));
     const box = document.createElement('div'); box.className = 'st'; box.innerHTML = '<div class="loading">Loading</div>';
     host.querySelector('.st').replaceWith(box);
-    try { await (k === 'business' ? renderBusiness : renderPermissions)(box); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+    try { await parts[k][1](box); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   };
   $('#stChips').addEventListener('click', e => { const b = e.target.closest('[data-st]'); if (b) show(b.dataset.st); });
   await show(settingsView);

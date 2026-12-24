@@ -11,17 +11,20 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css?v=63">
-  <script defer src="/brand.js?v=63"></script>
-  <script defer src="/chat.js?v=63"></script>
-  <script defer src="/pages.js?v=63"></script>
-  <script defer src="/desk.js?v=63"></script>
-  <script defer src="/money.js?v=63"></script>
-  <script defer src="/receipt.js?v=63"></script>
-  <script defer src="/catalog.js?v=63"></script>
-  <script defer src="/shop.js?v=63"></script>
-  <script defer src="/permissions.js?v=63"></script>
-  <script defer src="/app.js?v=63"></script>
+  <link rel="stylesheet" href="/styles.css?v=70">
+  <script defer src="/brand.js?v=70"></script>
+  <script defer src="/chat.js?v=70"></script>
+  <script defer src="/pages.js?v=70"></script>
+  <script defer src="/desk.js?v=70"></script>
+  <script defer src="/money.js?v=70"></script>
+  <script defer src="/receipt.js?v=70"></script>
+  <script defer src="/catalog.js?v=70"></script>
+  <script defer src="/shop.js?v=70"></script>
+  <script defer src="/permissions.js?v=70"></script>
+  <script defer src="/scan.js?v=70"></script>
+  <script defer src="/care.js?v=70"></script>
+  <script defer src="/backup.js?v=70"></script>
+  <script defer src="/app.js?v=70"></script>
 </head>
 <body class="mode-app booting">
   <!-- Opening screen while the app starts -->
@@ -52,6 +55,7 @@
         <label>Phone number<input type="tel" name="phone" required maxlength="20" autocomplete="tel" placeholder="07XX XXX XXX"></label>
         <label>Password, at least 8 characters<span class="pw"><input type="password" name="password" required minlength="8" autocomplete="new-password"><button type="button" class="eye">Show</button></span></label>
         <label>Email, if you have one<input type="email" name="email" autocomplete="email"></label>
+        <label id="friendRow" class="hidden">Friend's code, if you have one<input name="friend" maxlength="20" autocomplete="off" autocapitalize="characters"></label>
         <div id="signupFeedback" class="feedback" aria-live="polite"></div>
         <button type="submit" class="btn btn-main big">Create account</button>
         <button type="button" class="btn btn-line big" data-auth="login">I already have an account</button>

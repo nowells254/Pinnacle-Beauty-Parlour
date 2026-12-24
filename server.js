@@ -105,6 +105,7 @@ app.get(['/icon-192.png', '/icon-512.png', '/icon-mask.png'], (req, res, next) =
     res.send(r.rows[0].data);
   }).catch(next);
 });
+app.get('/vendor/zxing.js', (req, res) => res.set('Cache-Control', 'public, max-age=604800').type('js').sendFile(path.join(__dirname, 'node_modules/@zxing/library/umd/index.min.js')));
 app.use(express.static(path.join(__dirname, 'public'), {
   etag: true,
   setHeaders: (res, file) => {
@@ -282,6 +283,7 @@ async function appSecret(key, make) {
   await pool.query('INSERT INTO app_secrets(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value', [key, encryptCode(make())]);
   return have();
 }
+const saveSecret = (key, value) => pool.query('INSERT INTO app_secrets(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value', [key, encryptCode(value)]);
 async function setupPush() {
   pushKeys = JSON.parse(await appSecret('push_keys', () => JSON.stringify(webpush.generateVAPIDKeys())));
   webpush.setVapidDetails('mailto:' + (process.env.ADMIN_EMAIL || 'owner@example.com'), pushKeys.publicKey, pushKeys.privateKey);
@@ -358,11 +360,11 @@ async function announce(b, { title = 'New booking', fresh = true, except = null 
 }
 
 // A message in the client's chat, from the salon, plus an alert
-async function tellClient(b, title, text, tab = 'mybookings') {
+async function tellClient(b, title, text, tab = 'mybookings', action = '') {
   if (!b.user_id) return false;
   const owner = await pool.query("SELECT id FROM users WHERE role='admin' ORDER BY created_at LIMIT 1");
   if (!owner.rowCount || owner.rows[0].id === b.user_id) return false;
-  await pool.query("INSERT INTO messages(id,booking_id,from_user_id,to_user_id,sender_role,body) VALUES($1,$2,$3,$4,'admin',$5)", [makeId('MSG'), b.id, owner.rows[0].id, b.user_id, text]);
+  await pool.query("INSERT INTO messages(id,booking_id,from_user_id,to_user_id,sender_role,body,action) VALUES($1,$2,$3,$4,'admin',$5,$6)", [makeId('MSG'), b.id, owner.rows[0].id, b.user_id, text, action]);
   push([b.user_id], { title, body: text, tab });
   return true;
 }
@@ -790,6 +792,9 @@ async function initDb() {
     );
   }
 
+  await care.setup(); // after the services, so each one gets its usual time to come back
+  await backups.setup();
+
   const settings = [
     ['salon_name', salon.name],
     ['whatsapp', salon.whatsapp],
@@ -874,11 +879,20 @@ function qrOf(text) {
 }
 const books = require('./money')(app, { need, unless, allowed, blocked, hidePhone, receiptSeal, qrOf, pool, requireAuth, requireDesk, requireAdmin, asyncRoute, cleanText, validDate, validTime, salonNow, makeId, push, deskIds, tellClient, waNumber, salon, csvCell, payLimiter });
 const shop = require('./shop')(app, books.tools);
+const care = require('./care')(app, { tools: books.tools, need, unless, allowed, blocked, asyncRoute, uploadMiddleware, normPhone, tellClient, workersFor, crypto, isDesk });
+const copyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 80 * 1024 * 1024 } }).single('file');
+const backups = require('./backup')(app, {
+  pool, requireAdmin, asyncRoute, cleanText, salonNow, makeId, appSecret, saveSecret, version: '7.0',
+  uploadCopy: (req, res, next) => copyUpload(req, res, err => err ? res.status(400).json({ error: 'This file could not be read. A backup is smaller than 80 MB.' }) : next()),
+  checkPassword: async (id, word) => { const u = await pool.query('SELECT password_hash FROM users WHERE id=$1', [id]); return !!u.rowCount && typeof word === 'string' && bcrypt.compare(word, u.rows[0].password_hash); },
+  salonName: async () => (await pool.query("SELECT value FROM salon_settings WHERE key='salon_name'")).rows[0]?.value || salon.name,
+  restored: async () => { await setupPush(); await doorCode(); }
+});
 perms.routes(app, { pool, requireAdmin, asyncRoute, cleanText });
 
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '6.3' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '7.0' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
@@ -889,6 +903,7 @@ app.get('/api/config', asyncRoute(async (req, res) => {
   res.json({
     pushKey: pushKeys.publicKey,
     closedDates: off.rows.map(x => x.day),
+    friends: (await care.plan()).friend.on,
     name: s.salon_name || salon.name,
     currency: s.currency || salon.currency,
     timeZone: s.timeZone || salon.timeZone,
@@ -950,6 +965,8 @@ app.post('/api/auth/signup', signupLimiter, asyncRoute(async (req, res) => {
   if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
   const exists = await pool.query('SELECT 1 FROM users WHERE phone_norm=$1 OR ($2::text IS NOT NULL AND email=$2)', [phoneNorm, email]);
   if (exists.rowCount) return res.status(409).json({ error: 'You already have an account with this phone number or email. Please log in, or tap Forgot password.' });
+  const inviter = req.body.friend ? await care.codeOwner(req.body.friend) : null;
+  if (care.friendCode(req.body.friend) && !inviter) return res.status(400).json({ error: 'We don\'t know this friend code. Check it, or leave it empty.', code: 'friend' });
   const hash = await bcrypt.hash(password, 12);
   const id = makeId('CLT');
   const recoveryCode = makeRecoveryCode();
@@ -957,6 +974,7 @@ app.post('/api/auth/signup', signupLimiter, asyncRoute(async (req, res) => {
     'INSERT INTO users(id,email,password_hash,full_name,phone,phone_norm,recovery_enc,role) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id',
     [id, email, hash, fullName, phone, phoneNorm, encryptCode(recoveryCode), 'client']);
   if (!ins.rowCount) return res.status(409).json({ error: 'You already have an account. Please log in.' });
+  if (inviter) await care.joined(id, inviter).catch(e => console.error('Friend:', e.message));
   setAuthCookie(res, { id, role: 'client' });
   res.status(201).json({ ok: true, id, email, phone, role: 'client', fullName, recoveryCode });
 }));
@@ -1132,11 +1150,16 @@ app.post('/api/bookings', unless('book'), bookingLimiter, asyncRoute(async (req,
       if (c) return stop(409, clashText(worker.name, c), { code: 'worker' });
     }
     const offer = (await liveOffers(client, now.today)).get(svc.id);
-    const price = offer ? offer.offer_price : svc.price;
+    let price = offer ? offer.offer_price : svc.price, reward = null, off = 0;
     // The client always pays the price that was on the screen
     if (req.body.price !== undefined && Number(req.body.price) !== price) return stop(409, `The price is now ${salon.currency} ${Number(price).toLocaleString('en-KE')}. Please check it and book again.`, { code: 'price' });
+    const wanted = req.user.role === 'client' && !blocked(req.user, 'rewards') ? cleanText(req.body.reward, 30) : '';
+    if (wanted) {
+      try { reward = await care.hold(client, wanted, userId); } catch (e) { if (!e.status) throw e; return stop(e.status, e.message, { code: 'reward' }); }
+      off = care.offFrom(reward, price); price -= off;
+    }
     const id = 'PB-' + crypto.randomBytes(5).toString('hex').toUpperCase();
-    const inserted = await client.query(`INSERT INTO bookings(id,user_id,customer_name,phone,service_id,service_name,price,duration,appointment_date,appointment_time,notes,full_price,offer_id,outside_hours,worker_id,worker_asked) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id,customer_name,phone,service_name,price,full_price,outside_hours,duration,appointment_date,appointment_time,notes,status,created_at`, [id, userId, name, phone, svc.id, svc.name, price, svc.duration, date, time, notes, offer ? svc.price : null, offer ? offer.id : null, outside, workerId, !!workerId]);
+    const inserted = await client.query(`INSERT INTO bookings(id,user_id,customer_name,phone,service_id,service_name,price,duration,appointment_date,appointment_time,notes,full_price,offer_id,outside_hours,worker_id,worker_asked,reward_id,reward_off) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id,customer_name,phone,service_name,price,full_price,outside_hours,duration,appointment_date,appointment_time,notes,status,created_at`, [id, userId, name, phone, svc.id, svc.name, price, svc.duration, date, time, notes, offer || off ? svc.price : null, offer ? offer.id : null, outside, workerId, !!workerId, reward ? reward.id : null, off]);
     await client.query('COMMIT');
     push(await deskIds(req.user.id, 'confirm'), { title: 'New booking', body: `${name}: ${svc.name}, ${whenText(date, time)}${worker ? `, with ${worker.name}` : ''}`, tab: 'bookings' });
     const whatsapp = hours.whatsapp || salon.whatsapp;
@@ -1201,7 +1224,7 @@ app.get('/api/availability/days', requireAuth, asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/my/bookings', requireAuth, asyncRoute(async (req, res) => {
-  const r = await pool.query(`SELECT b.id,b.service_name,b.price,b.full_price,b.duration,b.appointment_date,b.appointment_time,b.status,b.notes,b.created_at,b.queue_state,b.walk_in,w.full_name AS worker_name, COALESCE(b.finished_at >= $2::timestamptz, FALSE) AS counted
+  const r = await pool.query(`SELECT b.id,b.service_name,b.price,b.full_price,b.reward_off,b.duration,b.appointment_date,b.appointment_time,b.status,b.notes,b.created_at,b.queue_state,b.walk_in,w.full_name AS worker_name, COALESCE(b.finished_at >= $2::timestamptz, FALSE) AS counted
     FROM bookings b LEFT JOIN users w ON w.id=b.worker_id WHERE b.user_id=$1 ORDER BY b.appointment_date DESC, b.appointment_time DESC`, [req.user.id, await books.startOf()]);
   const pays = await books.mineOf(req.user.id);
   res.json(r.rows.map(b => { const mine = pays.filter(p => p.booking_id === b.id); return { ...b, payments: mine, paid: mine.filter(p => p.status === 'ok').reduce((n, p) => n + p.amount, 0) }; }));
@@ -1315,7 +1338,7 @@ app.get('/api/messages/thread/:peerId', requireAuth, asyncRoute(async (req, res)
   const peerId = cleanText(req.params.peerId, 30);
   const r = await pool.query(`
     SELECT * FROM (
-      SELECT m.id, m.body, m.from_user_id, m.created_at, m.read
+      SELECT m.id, m.body, m.from_user_id, m.created_at, m.read, m.action
       FROM messages m
       WHERE (m.from_user_id=$1 AND m.to_user_id=$2)
          OR (m.from_user_id=$2 AND m.to_user_id=$1)
@@ -1411,6 +1434,7 @@ app.get('/api/admin/bookings', need('bookings'), asyncRoute(async (req, res) => 
       ${books.PAID} AS paid, COALESCE(b.finished_at >= $1::timestamptz, FALSE) AS counted
     FROM bookings b LEFT JOIN users u ON u.id = b.user_id LEFT JOIN users w ON w.id = b.worker_id
     ORDER BY b.appointment_date DESC, b.appointment_time DESC LIMIT 2000`, [await books.startOf()]);
+  await care.withAllergies(r.rows.filter(b => ['Requested', 'Confirmed'].includes(b.status)), req.user);
   res.json(r.rows.map(b => {
     const when = `${b.service_name} on ${niceDate(b.appointment_date)} at ${String(b.appointment_time).slice(0, 5)}`;
     const text = b.status === 'Confirmed' ? `Hello ${b.customer_name}, your booking for ${when} is confirmed. We look forward to seeing you!`
@@ -1445,6 +1469,7 @@ app.patch('/api/admin/bookings/:id', need('confirm'), asyncRoute(async (req, res
     const b = await pool.query('SELECT appointment_date, appointment_time FROM bookings WHERE id=$1', [id]), now = salonNow(), x = b.rows[0];
     if (x && (x.appointment_date > now.today || (x.appointment_date === now.today && toMins(x.appointment_time) > now.mins))) return res.status(400).json({ error: 'The time of this booking has not come yet.' });
   }
+  if (!['Cancelled', 'Missed'].includes(status)) await care.letGo(id);
   const r = await pool.query(`UPDATE bookings SET status=$1, updated_at=NOW(),
       queue_state = CASE WHEN $1='Completed' AND queue_state IS NOT NULL THEN 'done' WHEN $1 IN ('Cancelled','Missed') THEN NULL ELSE queue_state END,
       finished_at = CASE WHEN $1='Completed' THEN COALESCE(finished_at, NOW()) ELSE finished_at END
@@ -1455,7 +1480,7 @@ app.patch('/api/admin/bookings/:id', need('confirm'), asyncRoute(async (req, res
     return res.json({ ...same.rows[0], clientNotified: false, already: true });
   }
   const b = r.rows[0];
-  if (status === 'Completed') await books.completed(b.id);
+  if (status === 'Completed') { await books.completed(b.id); await care.visited(b.id).catch(e => console.error('Reward:', e.message)); }
   const told = before.rows[0]?.status === 'Missed' ? false : await tellStatus(b);
   if (status === 'Confirmed' && before.rows[0].status === 'Requested') await announce(b, { except: req.user.id });
   if (b.worker_id && b.worker_id !== req.user.id && status === 'Cancelled') push([b.worker_id], { title: 'Booking cancelled', body: `${b.customer_name}: ${b.service_name}, ${whenText(b.appointment_date, b.appointment_time)}`, tab: 'work' });
@@ -1550,17 +1575,20 @@ app.post('/api/admin/services', need('services'), asyncRoute(async (req, res) =>
   if (name.length < 2 || !Number.isInteger(price) || price < 0 || !Number.isInteger(duration) || duration < 5 || duration > 600) {
     return res.status(400).json({ error: 'Enter a valid name, non-negative price, and duration 5–600 minutes.' });
   }
-  const r = await pool.query('INSERT INTO services(id,category,name,description,price,duration,icon,active) VALUES($1,$2,$3,$4,$5,$6,$7,TRUE) RETURNING *', [id, category, name, description, price, duration, icon]);
+  const again = Number(req.body.return_days ?? 0);
+  if (!Number.isInteger(again) || again < 0 || again > 365) return res.status(400).json({ error: 'Time to come back: write 0 to 52 weeks.' });
+  const r = await pool.query('INSERT INTO services(id,category,name,description,price,duration,icon,active,return_days) VALUES($1,$2,$3,$4,$5,$6,$7,TRUE,$8) RETURNING *', [id, category, name, description, price, duration, icon, again]);
   res.status(201).json(r.rows[0]);
 }));
 
 app.patch('/api/admin/services/:id', need('services'), asyncRoute(async (req, res) => {
-  const { category, name, description, price, duration, icon, active } = req.body;
+  const { category, name, description, price, duration, icon, active, return_days: again } = req.body;
+  if (again !== undefined && (!Number.isInteger(Number(again)) || Number(again) < 0 || Number(again) > 365)) return res.status(400).json({ error: 'Time to come back: write 0 to 52 weeks.' });
   if (name !== undefined && cleanText(name, 100).length < 2) return res.status(400).json({ error: 'Service name too short.' });
   if (price !== undefined && (!Number.isInteger(Number(price)) || Number(price) < 0)) return res.status(400).json({ error: 'Invalid price.' });
   if (duration !== undefined && (!Number.isInteger(Number(duration)) || Number(duration) < 5 || Number(duration) > 600)) return res.status(400).json({ error: 'Invalid duration.' });
   if (active !== undefined && typeof active !== 'boolean') return res.status(400).json({ error: 'Active must be true or false.' });
-  const r = await pool.query(`UPDATE services SET category=COALESCE($1,category), name=COALESCE($2,name), description=COALESCE($3,description), price=COALESCE($4,price), duration=COALESCE($5,duration), icon=COALESCE($6,icon), active=COALESCE($7,active), updated_at=NOW() WHERE id=$8 RETURNING *`, [
+  const r = await pool.query(`UPDATE services SET category=COALESCE($1,category), name=COALESCE($2,name), description=COALESCE($3,description), price=COALESCE($4,price), duration=COALESCE($5,duration), icon=COALESCE($6,icon), active=COALESCE($7,active), return_days=COALESCE($9,return_days), updated_at=NOW() WHERE id=$8 RETURNING *`, [
     category === undefined ? null : cleanText(category, 60),
     name === undefined ? null : cleanText(name, 100),
     description === undefined ? null : cleanText(description, 300),
@@ -1568,7 +1596,8 @@ app.patch('/api/admin/services/:id', need('services'), asyncRoute(async (req, re
     duration === undefined ? null : Number(duration),
     icon === undefined ? null : cleanText(icon, 8),
     active === undefined ? null : active,
-    cleanText(req.params.id, 50)
+    cleanText(req.params.id, 50),
+    again === undefined ? null : Number(again)
   ]);
   if (!r.rowCount) return res.status(404).json({ error: 'Service not found.' });
   res.json(r.rows[0]);
@@ -2182,6 +2211,7 @@ const slim = ({ queue_key, rank, queue_told, ...b }) => b;
 app.get('/api/desk/queue', need('queue', 'bookings'), asyncRoute(async (req, res) => {
   const q = await queueRows(), open = allowed(req.user, 'phones'), slimmer = b => open ? slim(b) : { ...slim(b), phone: '' };
   const team = await pool.query(`SELECT id, full_name AS name, avatar_url, role, staff_categories, staff_services, ${ON_DUTY} AS on_duty FROM users WHERE ${SERVES} ORDER BY full_name`), busy = await busySpans(pool);
+  await care.withAllergies([...q.asks, ...q.waiting, ...q.serving, ...q.done], req.user);
   res.json({
     today: q.now.today, mins: q.now.mins,
     asks: q.asks.map(slimmer), coming: (await pool.query(COMING, [q.now.today])).rows.map(b => open ? b : { ...b, phone: '' }), waiting: q.waiting.map(slimmer), serving: q.serving.map(slimmer), done: q.done.map(slimmer),
@@ -2230,6 +2260,7 @@ async function completeVisit(id) {
   if (!n) return null;
   await books.completed(n.id);
   await tellStatus(n);
+  await care.visited(n.id).catch(e => console.error('Reward:', e.message));
   tellNext();
   return n;
 }
@@ -2307,11 +2338,12 @@ app.get('/api/my/work', requireAuth, asyncRoute(async (req, res) => {
   if (!req.user.serves) return res.status(403).json({ error: 'Only for workers.' });
   const now = salonNow();
   const [q, next, me] = await Promise.all([queueRows(),
-    pool.query("SELECT id, customer_name, phone, service_name, duration, appointment_date, appointment_time, notes FROM bookings WHERE worker_id=$1 AND status='Confirmed' AND queue_state IS NULL AND appointment_date > $2::date ORDER BY appointment_date, appointment_time LIMIT 60", [req.user.id, now.today]),
+    pool.query("SELECT id, user_id, customer_name, phone, service_name, duration, appointment_date, appointment_time, notes FROM bookings WHERE worker_id=$1 AND status='Confirmed' AND queue_state IS NULL AND appointment_date > $2::date ORDER BY appointment_date, appointment_time LIMIT 60", [req.user.id, now.today]),
     pool.query(`SELECT ${ON_DUTY} AS on_duty FROM users WHERE id=$1`, [req.user.id])]);
   const tel = b => req.user.role === 'admin' || allowed(req.user, 'phones') ? b.phone || '' : '';
-  const mine = l => l.filter(b => b.worker_id === req.user.id).map(b => ({ id: b.id, phone: tel(b), customer_name: b.customer_name, service_name: b.service_name, duration: b.duration, appointment_date: b.appointment_date, appointment_time: b.appointment_time, notes: b.notes, walk_in: b.walk_in, arrived_at: b.arrived_at, served_at: b.served_at, work_done_at: b.work_done_at, here: b.here, no: b.no, asked: b.worker_asked, paid: b.price <= b.paid }));
-  res.json({ now: Date.now(), onDuty: me.rows[0].on_duty, waiting: mine(q.waiting), serving: mine(q.serving), done: mine(q.done), next: blocked(req.user, 'coming') ? [] : next.rows.map(b => ({ ...b, phone: tel(b) })) });
+  await care.withAllergies([...q.waiting, ...q.serving, ...q.done, ...next.rows].filter(b => b.worker_id === undefined || b.worker_id === req.user.id), req.user);
+  const mine = l => l.filter(b => b.worker_id === req.user.id).map(b => ({ id: b.id, allergy: b.allergy || '', card: !!b.card, phone: tel(b), customer_name: b.customer_name, service_name: b.service_name, duration: b.duration, appointment_date: b.appointment_date, appointment_time: b.appointment_time, notes: b.notes, walk_in: b.walk_in, arrived_at: b.arrived_at, served_at: b.served_at, work_done_at: b.work_done_at, here: b.here, no: b.no, asked: b.worker_asked, paid: b.price <= b.paid }));
+  res.json({ now: Date.now(), onDuty: me.rows[0].on_duty, waiting: mine(q.waiting), serving: mine(q.serving), done: mine(q.done), next: blocked(req.user, 'coming') ? [] : next.rows.map(({ user_id, ...b }) => ({ ...b, phone: tel(b) })) });
 }));
 app.patch('/api/my/work/:id', requireAuth, asyncRoute(async (req, res) => {
   const step = cleanText(req.body.step, 10);
@@ -2499,6 +2531,6 @@ app.use((err, req, res, next) => {
 });
 
 initDb()
-  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`Pinnacle BeautyParlour v6 listening on ${PORT}`)))
-  .then(() => { const run = () => sendReminders().catch(e => console.error('Reminders:', e.message)); setInterval(() => callAgain().catch(e => console.error('Calls:', e.message)), 60000).unref(); setTimeout(run, 5000); setInterval(run, 5 * 60 * 1000).unref(); })
+  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`Pinnacle BeautyParlour v7 listening on ${PORT}`)))
+  .then(() => { const run = () => sendReminders().catch(e => console.error('Reminders:', e.message)); setInterval(() => callAgain().catch(e => console.error('Calls:', e.message)), 60000).unref(); setTimeout(run, 5000); setInterval(run, 5 * 60 * 1000).unref(); const again = () => care.comeBack().catch(e => console.error('Come back:', e.message)); setTimeout(again, 20000).unref(); setInterval(again, 30 * 60 * 1000).unref(); backups.start(); })
   .catch(err => { console.error('Startup failed:', err); process.exit(1); });

@@ -65,6 +65,11 @@ module.exports = function shop(app, t) {
     if (!(v.low >= 0)) throw fail(400, 'Write at how many pieces the app should warn you.');
     return v;
   }
+  // Scanning a sticker must always find one item
+  async function freeCode(q, code, except = '') {
+    const x = code && (await q.query('SELECT name, size FROM shop_items WHERE active AND LOWER(code)=LOWER($1) AND id<>$2', [code, except])).rows[0];
+    if (x) throw fail(409, `This sticker number is already on ${full(x)}.`);
+  }
   function readDates(b) {
     const made = cleanText(b.made, 10) || null, expires = cleanText(b.expires, 10) || null, today = salonNow().today;
     if ((made && !validDate(made)) || (expires && !validDate(expires))) throw fail(400, 'Check the dates.');
@@ -85,6 +90,7 @@ module.exports = function shop(app, t) {
       const key = reqKey(req.body.key), again = key && (await q.query('SELECT item_id FROM shop_stock WHERE req_key=$1', [key])).rows[0];
       if (again) return again.item_id;
       const v = readItem(req.body), nid = makeId('ITM');
+      await freeCode(q, v.code);
       await q.query('INSERT INTO shop_items(id,name,grp,size,code,price,low) VALUES($1,$2,$3,$4,$5,$6,$7)', [nid, v.name, v.grp, v.size, v.code, v.price, v.low]).catch(sameName);
       await addStock(q, nid, req.body, req.user, key);
       return nid;
@@ -97,6 +103,7 @@ module.exports = function shop(app, t) {
       const i = await itemOf(q, req.params.id);
       if (req.body.active === false) return q.query('UPDATE shop_items SET active=FALSE WHERE id=$1', [i.id]);
       const v = readItem(req.body);
+      await freeCode(q, v.code, i.id);
       await q.query('UPDATE shop_items SET name=$1, grp=$2, size=$3, code=$4, price=$5, low=$6, active=TRUE WHERE id=$7', [v.name, v.grp, v.size, v.code, v.price, v.low, i.id]).catch(sameName);
     });
     res.json({ ok: true });
