@@ -48,15 +48,18 @@ function updateMsgBadge(count) {
     b.classList.toggle('hidden', !count);
   });
 }
-let unreadSeen = null, pendingSeen = null;
+let unreadSeen = null, pendingSeen = null, topaySeen = null;
 async function checkUnread() {
-  if (!user) { unreadSeen = pendingSeen = null; return; }
+  if (!user) { unreadSeen = pendingSeen = topaySeen = null; return; }
   try {
-    const { count, news = 0, pending = 0 } = await api('/api/messages/unread-count');
+    const { count, news = 0, pending = 0, topay = 0 } = await api('/api/messages/unread-count');
     updateMsgBadge(count);
     $$('[data-badge=news]').forEach(b => { b.textContent = news; b.classList.toggle('hidden', !news); });
     if (isDesk()) {
       $$('[data-badge=bookings]').forEach(b => { b.textContent = pending; b.classList.toggle('hidden', !pending); });
+      $$('[data-badge=money], [data-badge=topay]').forEach(b => { b.textContent = topay; b.classList.toggle('hidden', !topay); });
+      if (topaySeen !== null && topay > topaySeen) { Sound.received(); toast('A payment to check'); }
+      topaySeen = topay;
       if (pendingSeen !== null && pending > pendingSeen) { Sound.received(); toast('New booking to confirm'); }
       pendingSeen = pending;
     }

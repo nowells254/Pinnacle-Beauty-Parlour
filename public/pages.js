@@ -6,7 +6,7 @@
 const NAV = {
   admin: [
     ['Every day', [['overview', 'Home', 'home'], ['bookings', 'Bookings', 'calendar'], ['queue', 'Queue', 'queue'], ['clients', 'Clients', 'person'], ['messages', 'Messages', 'chat']]],
-    ['Your business', [['services', 'Services', 'list'], ['offers', 'Offers and news', 'tag'], ['staff', 'Staff', 'people'], ['gallery', 'Gallery', 'image'], ['reviews', 'Reviews', 'star']]],
+    ['Your business', [['money', 'Money', 'coins'], ['services', 'Services', 'list'], ['offers', 'Offers and news', 'tag'], ['staff', 'Staff', 'people'], ['gallery', 'Gallery', 'image'], ['reviews', 'Reviews', 'star']]],
     ['Set up', [['settings', 'Settings', 'sliders'], ['profile', 'My profile', 'key']]]
   ],
   client: [
@@ -18,22 +18,22 @@ const NAV = {
     ['For yourself', [['book', 'Book a service', 'plus'], ['mybookings', 'My bookings', 'check']]]
   ],
   reception: [
-    ['', [['queue', 'Queue', 'queue'], ['bookings', 'Bookings', 'calendar'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]]
+    ['', [['queue', 'Queue', 'queue'], ['bookings', 'Bookings', 'calendar'], ['money', 'Payments', 'coins'], ['messages', 'Messages', 'chat'], ['news', 'Offers and news', 'tag'], ['profile', 'Profile', 'person']]]
   ]
 };
 const BOTTOM = {
   admin: ['overview', 'bookings', 'queue', 'messages', 'more'],
-  reception: ['queue', 'bookings', 'messages', 'news', 'profile'],
+  reception: ['queue', 'bookings', 'money', 'messages', 'more'],
   client: ['home', 'book', 'mybookings', 'messages', 'profile'],
   staff: ['work', 'messages', 'news', 'profile', 'more']
 };
 const TITLES = {
-  queue: 'Queue today', work: 'My work', join: 'Join the queue', bookings: 'Bookings', clients: 'Clients', messages: 'Messages', services: 'Services', staff: 'Staff', gallery: 'Gallery', reviews: 'Reviews',
+  money: 'Money', queue: 'Queue today', work: 'My work', join: 'Join the queue', bookings: 'Bookings', clients: 'Clients', messages: 'Messages', services: 'Services', staff: 'Staff', gallery: 'Gallery', reviews: 'Reviews',
   settings: 'Settings', profile: 'My profile', book: 'Book a service', mybookings: 'My bookings', review: 'Reviews', offers: 'Offers and news', news: 'Offers and news'
 };
 let currentTab = '';
 let tabRun = 0;
-const badge = tab => ['messages', 'bookings', 'news'].includes(tab) ? `<b class="badge hidden" data-badge="${tab}"></b>` : '';
+const badge = tab => ['messages', 'bookings', 'news', 'money'].includes(tab) ? `<b class="badge hidden" data-badge="${tab}"></b>` : '';
 
 function renderDashTabs() {
   const groups = NAV[user.role] || NAV.client;
@@ -70,13 +70,13 @@ async function loadDashTab(tab) {
   const pages = {
     overview: renderOverview, bookings: renderAdminBookings, clients: renderClients, services: renderAdminServices, staff: renderStaff, reviews: renderAdminReviews,
     settings: renderSettings, messages: renderMessages, profile: renderProfile, home: renderClientHome, book: renderBook, mybookings: renderMyBookings,
-    review: renderClientReview, offers: renderAdminPosts, news: renderNews, queue: renderQueue, work: renderWork, join: renderJoin, gallery: user.role === 'admin' ? renderAdminGallery : renderClientGallery
+    review: renderClientReview, offers: renderAdminPosts, news: renderNews, queue: renderQueue, work: renderWork, money: renderMoney, join: renderJoin, gallery: user.role === 'admin' ? renderAdminGallery : renderClientGallery
   };
   markTab(tab);
   host.className = 'page page-' + tab + (['gallery', 'reviews', 'review', 'offers', 'news'].includes(tab) ? ' z-special' : '');
   wrap.classList.toggle('flush', tab === 'messages');
   $('#dashHead').classList.toggle('hidden', ['overview', 'home', 'messages', 'work'].includes(tab));
-  $('#dashTitle').textContent = TITLES[tab] || '';
+  $('#dashTitle').textContent = tab === 'money' && user.role !== 'admin' ? 'Payments' : TITLES[tab] || '';
   $('#dashTools').innerHTML = '';
   host.innerHTML = '<div class="loading">Loading</div>';
   wrap.replaceChildren(host);
@@ -219,6 +219,7 @@ async function renderOverview(host) {
         <button type="button" class="btn btn-soft" data-goto="bookings">See all bookings</button>
       </section>
       <div class="stack">
+        <div id="moneySlot"></div>
         <section class="card z-special tint">
           <h2>Needs your answer</h2>
           ${ask.length ? ask.slice(0, 4).map(b => `<div class="ask"><div><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}</span></div>
@@ -228,6 +229,7 @@ async function renderOverview(host) {
         ${todo.length ? `<section class="card"><h2>Finish setting up</h2>${todo.map(t => `<button type="button" class="todo" data-goto="${t[2]}"><span><strong>${t[0]}</strong><span>${t[1]}</span></span>${ic('back')}</button>`).join('')}</section>` : ''}
       </div>
     </div>`;
+  moneyCard($('#moneySlot')).catch(() => {});
   alertCard(host.querySelector('.alert-slot'), 'Know about new bookings and messages, even when the app is closed.');
   host.addEventListener('click', async e => {
     const b = e.target.closest('[data-set]'), c = e.target.closest('[data-chat]');
@@ -273,13 +275,14 @@ async function renderAdminBookings(host) {
     $$('#bkChips button').forEach(b => b.setAttribute('aria-pressed', !q && b.dataset.f === bookingFilter));
     $('#bkList').innerHTML = list.length ? list.map(b => {
       const s = shortDay(b.appointment_date);
-      const main = b.status === 'Requested' ? ['Confirmed', 'Confirm'] : b.status === 'Confirmed' && passed(b) ? ['Completed', 'Complete'] : null;
+      const main = b.status === 'Requested' ? ['Confirmed', 'Confirm'] : b.status === 'Confirmed' && passed(b) ? ['Completed', 'Complete'] : null, topay = b.price > b.paid && (live(b) || (b.status === 'Completed' && b.counted));
       return `<article class="bk">
         <div class="date"><span>${s.m}</span><strong>${s.n}</strong></div>
-        <div class="bk-main"><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${priceText(b.price)}${b.full_price != null ? ` (offer, normally ${priceText(b.full_price)})` : ''}</span><span>${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}${b.phone ? `, ${esc(b.phone)}` : ''}${b.walk_in ? ', walk-in' : ''}</span>${b.missed_before && live(b) ? `<span class="same">Did not come ${b.missed_before} time${b.missed_before > 1 ? 's' : ''} before</span>` : ''}${b.outside_hours && live(b) ? '<span class="same">Outside your opening hours</span>' : ''}${together(b)}${whoPick(b)}${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div>
+        <div class="bk-main"><strong>${esc(b.customer_name)}</strong><span>${esc(b.service_name)}, ${priceText(b.price)}${b.full_price != null ? ` (offer, normally ${priceText(b.full_price)})` : ''}${b.paid ? `. Paid ${money(b.paid)}` : ''}</span><span>${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}${b.phone ? `, ${esc(b.phone)}` : ''}${b.walk_in ? ', walk-in' : ''}</span>${b.missed_before && live(b) ? `<span class="same">Did not come ${b.missed_before} time${b.missed_before > 1 ? 's' : ''} before</span>` : ''}${b.outside_hours && live(b) ? '<span class="same">Outside your opening hours</span>' : ''}${together(b)}${whoPick(b)}${b.notes ? `<em>${esc(b.notes)}</em>` : ''}</div>
         ${pill(b.status)}
         <div class="bk-act">${main ? `<button type="button" class="btn btn-main" data-set="${main[0]}" data-id="${esc(b.id)}">${main[1]}</button>` : ''}
-        ${moreMenu(b.customer_name, [
+        ${!main && topay && b.status === 'Completed' ? `<button type="button" class="btn btn-main" data-topay="${esc(b.id)}">Take payment</button>` : ''}${moreMenu(b.customer_name, [
+          topay && (main || live(b)) && `<button type="button" data-topay="${esc(b.id)}">Take payment</button>`,
           b.phone && `<a href="${esc(b.client_whatsapp)}" target="_blank" rel="noopener">WhatsApp</a>`,
           b.phone && `<a href="tel:${esc(b.phone)}">Call</a>`,
           live(b) && !b.queue_state && `<button type="button" data-move="${esc(b.id)}">Change the time</button>`,
@@ -306,7 +309,8 @@ async function renderAdminBookings(host) {
     } catch (err) { s.value = b.worker_id || ''; toast(err.message); }
   });
   $('#bkList').addEventListener('click', async e => {
-    const mv = e.target.closest('[data-move]');
+    const mv = e.target.closest('[data-move]'), tp = e.target.closest('[data-topay]');
+    if (tp) return paySheet(rows.find(x => x.id === tp.dataset.topay), () => loadDashTab('bookings'));
     if (mv) { const b = rows.find(x => x.id === mv.dataset.move); return bookSheet({ id: b.service_id, name: `${b.customer_name}: ${b.service_name}`, price: b.price, duration: b.duration }, b); }
     const set = e.target.closest('[data-set]'), del = e.target.closest('[data-del]'), chat = e.target.closest('[data-chat]');
     if (chat) { replyTarget = { id: chat.dataset.chat, name: chat.dataset.name }; return goTab('messages'); }
@@ -317,7 +321,8 @@ async function renderAdminBookings(host) {
     (set || del).disabled = true;
     try {
       if (set) await setBooking(set.dataset.id, set.dataset.set);
-      else { await api(`/api/admin/bookings/${encodeURIComponent(del.dataset.del)}`, { method: 'DELETE' }); toast('Booking deleted'); }
+      if (del) { await api(`/api/admin/bookings/${encodeURIComponent(del.dataset.del)}`, { method: 'DELETE' }); toast('Booking deleted'); }
+      if (set?.dataset.set === 'Completed') { const b = rows.find(x => x.id === set.dataset.id); await loadDashTab('bookings'); if (b.price > b.paid) paySheet(b, () => loadDashTab('bookings')); return; }
       loadDashTab('bookings');
     } catch (err) { (set || del).disabled = false; toast(err.message); }
   });
@@ -416,7 +421,7 @@ async function renderAdminServices(host) {
 async function renderStaff(host) {
   const data = await api('/api/admin/staff');
   const { people = [], categories = [], services: svc = [] } = data;
-  $('#dashTools').innerHTML = '<button type="button" class="btn btn-main" id="addStaff">Add a worker</button>';
+  $('#dashTools').innerHTML = '<button type="button" class="btn btn-line" id="addDesk">Add a receptionist</button><button type="button" class="btn btn-main" id="addStaff">Add a worker</button>';
   host.innerHTML = `<div id="resetCodeBox" class="code-box hidden"></div>
     <div class="card rows">${people.map(p => {
       const names = String(p.staff_services || '').split(',').filter(Boolean).map(id => svc.find(x => x.id === id)?.name).filter(Boolean);
@@ -424,12 +429,13 @@ async function renderStaff(host) {
       return `<article class="cl">${avatarHtml(p.full_name || p.phone || p.email, '', 46)}<div class="bk-main"><strong>${esc(p.full_name || 'No name')}</strong><span>${esc(p.phone || p.email || '')}</span><span>${p.role === 'admin' ? 'Owner access, sees everything' : p.role === 'reception' ? 'Receptionist' : ''}${p.role !== 'staff' && does.length ? '. Also does ' : ''}${does.length ? esc(does.join(', ')) : p.role === 'staff' ? 'No services chosen yet' : ''}</span>${p.role === 'staff' || does.length ? `<span class="${p.on_duty ? 'on-duty' : ''}">${p.on_duty ? 'At work now' : 'Not at work'}</span>` : ''}</div>
       <div class="bk-act">${p.id === user.id ? `<span class="quiet">You</span><button type="button" class="btn btn-soft" data-edit="${esc(p.id)}">My services</button>` : `<button type="button" class="btn btn-soft" data-edit="${esc(p.id)}">Edit</button>${moreMenu(p.full_name, [`<button type="button" data-reset-code="${esc(p.id)}" data-name="${esc(p.full_name || p.phone || p.email)}">Reset password</button>`, `<button type="button" class="bad" data-demote="${esc(p.id)}">Remove from staff</button>`])}`}</div></article>`;
     }).join('')}</div>
-    <p class="quiet">A worker must first create an account in the app. Then add them here with their phone number.</p>`;
-  const edit = p => {
+    <p class="quiet">A worker or receptionist must first create an account in the app. Then add them here with their phone number. Set their commission and salary under Money, Worker pay.</p>`;
+  const edit = (p, role = p?.role) => {
     const c0 = String(p?.staff_categories || '').split(',').map(x => x.trim()), s0 = String(p?.staff_services || '').split(',').map(x => x.trim()), me = p?.id === user.id;
-    const box = openSheet(me ? 'Services you do yourself' : p ? 'Edit' : 'Add a worker', `<form class="form">
+    const box = openSheet(me ? 'Services you do yourself' : p ? 'Edit' : role === 'reception' ? 'Add a receptionist' : 'Add a worker', `<form class="form">
       <label>Phone number or email they signed up with<input name="who" required value="${esc(p?.phone || p?.email || '')}" ${p ? 'readonly' : ''} placeholder="07XX XXX XXX"></label>
-      <label class="${me ? 'hidden' : ''}">What can they open?<select name="role"><option value="staff">Worker, sees only their own work</option><option value="reception" ${p?.role === 'reception' ? 'selected' : ''}>Receptionist, handles bookings and the queue</option><option value="admin" ${p?.role === 'admin' ? 'selected' : ''}>Owner access, sees and changes everything</option></select></label>
+      <label class="${me ? 'hidden' : ''}">What can they open?<select name="role"><option value="staff">Worker, sees only their own work</option><option value="reception" ${role === 'reception' ? 'selected' : ''}>Receptionist, handles bookings, payments and the queue</option><option value="admin" ${p?.role === 'admin' ? 'selected' : ''}>Owner access, sees and changes everything</option></select></label>
+      <p class="quiet desk-note">A receptionist needs no services. Tick some only if they also serve clients.</p>
       <fieldset><legend>${me ? 'Service groups' : 'Service groups they offer'}</legend><div class="checks">${categories.map(c => `<label><input type="checkbox" name="cat" value="${esc(c)}" ${c0.includes(c) ? 'checked' : ''}><span>${esc(c)}</span></label>`).join('')}</div></fieldset>
       <details class="fold" ${s0.some(Boolean) ? 'open' : ''}><summary>Or choose single services</summary>${categories.map(c => `<p>${esc(c)}</p><div class="checks">${svc.filter(x => x.category === c).map(x => `<label><input type="checkbox" name="svc" value="${esc(x.id)}" ${s0.includes(x.id) ? 'checked' : ''}><span>${esc(x.name)}</span></label>`).join('')}</div>`).join('')}</details>
       <button type="submit" class="btn btn-main big">Save</button></form>`);
@@ -444,6 +450,7 @@ async function renderStaff(host) {
     });
   };
   $('#addStaff').addEventListener('click', () => edit(null));
+  $('#addDesk').addEventListener('click', () => edit(null, 'reception'));
   bindResetCodeButtons(host);
   host.addEventListener('click', async e => {
     const ed = e.target.closest('[data-edit]'), de = e.target.closest('[data-demote]');
@@ -664,7 +671,7 @@ function bookSheet(s, move = null) {
     <div><span class="lab" id="boTimeLab">Time</span><p class="quiet" id="boNote" aria-live="polite">Looking for free times</p><div id="boTimes"></div><p class="quiet busy-note" id="boBusy" aria-live="polite"></p></div>
     ${move ? '' : `<div class="pair"><label>Your name<input name="who" required minlength="2" maxlength="100" value="${esc(user.fullName || '')}"></label><label>Phone number<input name="tel" type="tel" required value="${esc(user.phone || '')}"></label></div>
     <label>Notes, if any<textarea name="notes" rows="2" maxlength="500" placeholder="${esc(KINDS[kindOf(config.businessType)].notes)}"></textarea></label>`}
-    <div class="feedback" id="boFb" aria-live="polite"></div><button type="submit" class="btn btn-main big">Book</button><p class="quiet">${!move ? 'Pay when you come. We will confirm your booking.' : isDesk() ? 'The client is told in the app.' : 'We will confirm the new time.'}</p></form>`);
+    ${move ? '' : '<div id="boPay"></div>'}<div class="feedback" id="boFb" aria-live="polite"></div><button type="submit" class="btn btn-main big">Book</button><p class="quiet">${!move ? 'We will confirm your booking.' : isDesk() ? 'The client is told in the app.' : 'We will confirm the new time.'}</p></form>`);
   const f = box.querySelector('form'), go = f.querySelector('[type=submit]'), here = () => f.isConnected;
   const label = () => { go.textContent = day && time ? `${move ? 'Move to' : 'Book'} ${dayWord(day)} at ${time}` : 'Choose a time'; busyNote(); };
   const name = () => workers.find(w => w.id === worker)?.name || '';
@@ -730,7 +737,9 @@ function bookSheet(s, move = null) {
         return loadDashTab(currentTab);
       }
       const d = await api('/api/bookings', { method: 'POST', body: JSON.stringify({ name: f.who.value.trim(), phone: f.tel.value.trim(), service: s.id, date: day, time, worker, price: priceNow(s), notes: f.notes.value.trim() }) });
-      closeSheet(); goTab('mybookings'); showSuccess(d, `${s.name}, ${dayWord(day)} at ${time}${worker ? `, with ${name()}` : ''}.${d.booking?.outside_hours ? ' This is outside our usual hours, so please wait for our answer before you come.' : ''}`);
+      closeSheet(); goTab('mybookings'); const dep = f.payhow?.value === 'now' && d.booking;
+      showSuccess(d, `${s.name}, ${dayWord(day)} at ${time}${worker ? `, with ${name()}` : ''}.${d.booking?.outside_hours ? ' This is outside our usual hours, so please wait for our answer before you come.' : ''}`);
+      if (dep) { $('#successModal').classList.add('hidden'); toast('Booked. Now pay your deposit.'); clientPay({ ...d.booking, status: 'Requested', payments: [], paid: 0 }); }
     } catch (err) {
       if (err.code === 'price') {
         services = await api('/api/services').catch(() => services);
@@ -743,6 +752,11 @@ function bookSheet(s, move = null) {
   });
   label();
   load();
+  if (!move && user.role !== 'admin') loadWays().then(() => {
+    const dep = depositOf(priceNow(s)), el = $('#boPay');
+    if (!el || !dep || !phoneWays().length) return;
+    el.innerHTML = `<fieldset><legend>How will you pay?</legend><div class="checks"><label><input type="radio" name="payhow" value="salon" checked><span>At the salon</span></label><label><input type="radio" name="payhow" value="now"><span>Deposit of ${money(dep)} now, by M-Pesa</span></label></div></fieldset>`;
+  });
 }
 
 // ================= OFFERS AND NEWS =================
@@ -848,13 +862,17 @@ async function renderAdminPosts(host) {
 }
 
 async function renderMyBookings(host) {
-  const rows = await api('/api/my/bookings');
+  const [rows] = await Promise.all([api('/api/my/bookings'), loadWays()]);
   const t = todayLocal(), isNext = b => ['Requested', 'Confirmed'].includes(b.status) && String(b.appointment_date).slice(0, 10) >= t;
   const next = rows.filter(isNext).reverse(), past = rows.filter(b => !isNext(b));
-  const card = b => { const s = shortDay(b.appointment_date); return `<article class="mine-card ${isNext(b) ? '' : 'past'}"><div class="date"><span>${s.m}</span><strong>${s.n}</strong></div><div class="bk-main"><strong>${esc(b.service_name)}</strong><span>${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}</span><span>${priceHtml(b.full_price != null ? { price: b.full_price, offer_price: b.price } : b)}</span>${b.worker_name ? `<span>With ${esc(b.worker_name)}</span>` : ''}${pill(b.status).replace('To confirm', 'Waiting for our answer').replace('Did not come', 'Missed')}</div>${isNext(b) && !b.queue_state ? `<div class="mine-act"><button type="button" class="btn btn-soft" data-move="${esc(b.id)}">Change time</button><button type="button" class="btn btn-line" data-cancel="${esc(b.id)}">Cancel</button></div>` : ''}</article>`; };
+  const canPay = b => phoneWays().length && (['Requested', 'Confirmed'].includes(b.status) || (b.status === 'Completed' && b.counted)) && b.price > b.payments.filter(p => p.status !== 'cancelled').reduce((n, p) => n + p.amount, 0);
+  const card = b => { const s = shortDay(b.appointment_date); return `<article class="mine-card ${isNext(b) ? '' : 'past'}"><div class="date"><span>${s.m}</span><strong>${s.n}</strong></div><div class="bk-main"><strong>${esc(b.service_name)}</strong><span>${esc(dayWord(b.appointment_date))} at ${hhmm(b.appointment_time)}</span><span>${priceHtml(b.full_price != null ? { price: b.full_price, offer_price: b.price } : b)}</span>${b.worker_name ? `<span>With ${esc(b.worker_name)}</span>` : ''}${payInfo(b)}${pill(b.status).replace('To confirm', 'Waiting for our answer').replace('Did not come', 'Missed')}</div>${isNext(b) && !b.queue_state ? `<div class="mine-act"><button type="button" class="btn btn-soft" data-move="${esc(b.id)}">Change time</button><button type="button" class="btn btn-line" data-cancel="${esc(b.id)}">Cancel</button></div>` : ''}${canPay(b) || b.payments.some(p => p.receipt) ? `<div class="mine-act pays">${canPay(b) ? `<button type="button" class="btn btn-main" data-pay="${esc(b.id)}">Pay now</button>` : ''}${b.payments.filter(p => p.receipt).map(p => `<button type="button" class="btn btn-soft" data-receipt="${esc(p.id)}">Receipt ${esc(p.receipt)}</button>`).join('')}</div>` : ''}</article>`; };
   host.innerHTML = rows.length ? `${next.length ? `<h2>Coming up</h2>${next.map(card).join('')}` : ''}${past.length ? `<h2>Past</h2>${past.map(card).join('')}` : ''}<button type="button" class="btn btn-main big" data-goto="book">Book a service</button>`
     : '<div class="empty">You have no bookings yet.<button type="button" class="btn btn-main" data-goto="book">Book a service</button></div>';
   host.addEventListener('click', async e => {
+    const py = e.target.closest('[data-pay]'), rc = e.target.closest('[data-receipt]');
+    if (py) return clientPay(rows.find(r => r.id === py.dataset.pay));
+    if (rc) return receiptSheet(rc.dataset.receipt);
     const b = e.target.closest('[data-cancel]'), mv = e.target.closest('[data-move]');
     if (mv) { const x = rows.find(r => r.id === mv.dataset.move); return bookSheet({ id: '', name: x.service_name, price: x.price, duration: x.duration }, x); }
     if (!b || !confirm('Cancel this booking?')) return;

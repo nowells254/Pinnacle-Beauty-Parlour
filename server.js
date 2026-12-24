@@ -705,6 +705,7 @@ async function initDb() {
   await pool.query('CREATE INDEX IF NOT EXISTS push_subs_user_idx ON push_subs(user_id)');
   // Keys the app makes for itself, stored locked with SESSION_SECRET and never sent to a browser
   await pool.query('CREATE TABLE IF NOT EXISTS app_secrets (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  await books.setup();
   await setupPush();
   await doorCode();
   await pool.query('CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages(from_user_id, to_user_id, created_at DESC)');
@@ -781,9 +782,18 @@ const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, keyGenerat
 const bookingLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 12, keyGenerator: req => req.user.id, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many booking requests. Please wait a little.' } });
 const forgotLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many attempts. Wait 15 minutes.' } });
 const signupLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 40, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many sign-up attempts. Try again later.' } });
+// Money lives in its own file
+const csvCell = v => {
+  let t = String(v ?? '');
+  if (/^[=+\-@\t\r]/.test(t) && !/^[+-]?\d+$/.test(t)) t = "'" + t; // stop spreadsheets running typed-in formulas
+  return `"${t.replace(/"/g, '""')}"`;
+};
+const payLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, keyGenerator: req => req.user.id, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many tries. Please wait a little.' } });
+const books = require('./money')(app, { pool, requireAuth, requireDesk, requireAdmin, asyncRoute, cleanText, validDate, validTime, salonNow, makeId, push, deskIds, tellClient, waNumber, salon, csvCell, payLimiter });
+
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '5.1' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '6.0' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
@@ -1102,9 +1112,10 @@ app.get('/api/availability/days', requireAuth, asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/my/bookings', requireAuth, asyncRoute(async (req, res) => {
-  const r = await pool.query(`SELECT b.id,b.service_name,b.price,b.full_price,b.duration,b.appointment_date,b.appointment_time,b.status,b.notes,b.created_at,b.queue_state,b.walk_in,w.full_name AS worker_name
-    FROM bookings b LEFT JOIN users w ON w.id=b.worker_id WHERE b.user_id=$1 ORDER BY b.appointment_date DESC, b.appointment_time DESC`, [req.user.id]);
-  res.json(r.rows);
+  const r = await pool.query(`SELECT b.id,b.service_name,b.price,b.full_price,b.duration,b.appointment_date,b.appointment_time,b.status,b.notes,b.created_at,b.queue_state,b.walk_in,w.full_name AS worker_name, COALESCE(b.finished_at >= $2::timestamptz, FALSE) AS counted
+    FROM bookings b LEFT JOIN users w ON w.id=b.worker_id WHERE b.user_id=$1 ORDER BY b.appointment_date DESC, b.appointment_time DESC`, [req.user.id, await books.startOf()]);
+  const pays = await books.mineOf(req.user.id);
+  res.json(r.rows.map(b => { const mine = pays.filter(p => p.booking_id === b.id); return { ...b, payments: mine, paid: mine.filter(p => p.status === 'ok').reduce((n, p) => n + p.amount, 0) }; }));
 }));
 
 function touchPresence(userId) {
@@ -1271,8 +1282,9 @@ app.get('/api/messages/unread-count', requireAuth, asyncRoute(async (req, res) =
     [req.user.id]
   );
   const news = req.user.role === 'admin' ? 0 : (await pool.query(`SELECT COUNT(*)::int AS n FROM posts p WHERE ${POST_LIVE} AND NOT EXISTS (SELECT 1 FROM post_views v WHERE v.post_id=p.id AND v.user_id=$2)`, [salonNow().today, req.user.id])).rows[0].n;
+  const topay = isDesk(req.user) ? await books.waitingCount() : 0;
   const pending = isDesk(req.user) ? (await pool.query("SELECT COUNT(*)::int AS n FROM bookings WHERE status='Requested'")).rows[0].n : 0;
-  res.json({ count: r.rows[0].count, news, pending });
+  res.json({ count: r.rows[0].count, news, pending, topay });
 }));
 
 app.post('/api/messages', requireAuth, asyncRoute(async (req, res) => {
@@ -1312,9 +1324,10 @@ app.get('/api/admin/me', requireAdmin, asyncRoute(async (req, res) => {
 
 app.get('/api/admin/bookings', requireDesk, asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT b.*, u.email AS client_email, w.full_name AS worker_name,
-      (SELECT COUNT(*)::int FROM bookings m WHERE m.user_id=b.user_id AND m.status='Missed' AND m.id<>b.id) AS missed_before
+      (SELECT COUNT(*)::int FROM bookings m WHERE m.user_id=b.user_id AND m.status='Missed' AND m.id<>b.id) AS missed_before,
+      ${books.PAID} AS paid, COALESCE(b.finished_at >= $1::timestamptz, FALSE) AS counted
     FROM bookings b LEFT JOIN users u ON u.id = b.user_id LEFT JOIN users w ON w.id = b.worker_id
-    ORDER BY b.appointment_date DESC, b.appointment_time DESC LIMIT 2000`);
+    ORDER BY b.appointment_date DESC, b.appointment_time DESC LIMIT 2000`, [await books.startOf()]);
   res.json(r.rows.map(b => {
     const when = `${b.service_name} on ${niceDate(b.appointment_date)} at ${String(b.appointment_time).slice(0, 5)}`;
     const text = b.status === 'Confirmed' ? `Hello ${b.customer_name}, your booking for ${when} is confirmed. We look forward to seeing you!`
@@ -1340,6 +1353,8 @@ app.patch('/api/admin/bookings/:id', requireDesk, asyncRoute(async (req, res) =>
   const id = cleanText(req.params.id, 30);
   const status = cleanText(req.body.status, 20);
   if (!['Requested', 'Confirmed', 'Completed', 'Cancelled', 'Missed'].includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+  const before = await pool.query('SELECT status FROM bookings WHERE id=$1', [id]);
+  if (before.rows[0]?.status === 'Completed' && status !== 'Completed' && await books.hasMoney(id)) return res.status(409).json({ error: 'This visit is finished and has a payment, so it cannot change.' });
   if (status === 'Missed') {
     const b = await pool.query('SELECT appointment_date, appointment_time FROM bookings WHERE id=$1', [id]), now = salonNow(), x = b.rows[0];
     if (x && (x.appointment_date > now.today || (x.appointment_date === now.today && toMins(x.appointment_time) > now.mins))) return res.status(400).json({ error: 'The time of this booking has not come yet.' });
@@ -1354,6 +1369,7 @@ app.patch('/api/admin/bookings/:id', requireDesk, asyncRoute(async (req, res) =>
     return res.json({ ...same.rows[0], clientNotified: false, already: true });
   }
   const b = r.rows[0];
+  if (status === 'Completed') await books.completed(b.id);
   const told = await tellStatus(b);
   if (b.worker_id && b.worker_id !== req.user.id && ['Confirmed', 'Cancelled'].includes(status)) push([b.worker_id], { title: status === 'Confirmed' ? 'New work for you' : 'Booking cancelled', body: `${b.customer_name}: ${b.service_name}, ${whenText(b.appointment_date, b.appointment_time)}`, tab: 'work' });
   tellNext();
@@ -1370,6 +1386,7 @@ app.patch('/api/admin/bookings/:id/worker', requireDesk, asyncRoute(async (req, 
   const old = await pool.query('SELECT worker_id, worker_asked FROM bookings WHERE id=$1', [id]);
   if (!old.rowCount) return res.status(404).json({ error: 'Booking not found.' });
   if (old.rows[0].worker_id === worker) return res.json({ ok: true, clientNotified: false });
+  if ((await pool.query("SELECT 1 FROM bookings WHERE id=$1 AND status='Completed'", [id])).rowCount) return res.status(409).json({ error: 'This visit is finished. The owner can correct it under Money.' });
   const b = (await pool.query('UPDATE bookings SET worker_id=$1, worker_asked=FALSE, updated_at=NOW() WHERE id=$2 RETURNING *', [worker, id])).rows[0];
   const name = await workerName(pool, worker), work = `${b.customer_name}: ${b.service_name}, ${whenText(b.appointment_date, b.appointment_time)}`;
   let told = false;
@@ -1415,6 +1432,7 @@ app.patch('/api/my/bookings/:id/move', requireAuth, bookingLimiter, asyncRoute((
 
 app.delete('/api/admin/bookings/:id', requireAdmin, asyncRoute(async (req, res) => {
   const id = cleanText(req.params.id, 30);
+  if (await books.hasMoney(id)) return res.status(409).json({ error: 'This booking has a payment, so it stays in the records.' });
   const r = await pool.query('DELETE FROM bookings WHERE id=$1 RETURNING id', [id]);
   if (!r.rowCount) return res.status(404).json({ error: 'Booking not found.' });
   res.json({ ok: true });
@@ -1570,11 +1588,7 @@ app.get('/api/admin/stats', requireAdmin, asyncRoute(async (req, res) => {
 app.get('/api/admin/bookings/export', requireAdmin, asyncRoute(async (req, res) => {
   const r = await pool.query(`SELECT id, customer_name, phone, service_name, price, appointment_date, appointment_time, status, notes, created_at FROM bookings ORDER BY appointment_date DESC, appointment_time DESC LIMIT 2000`);
   const header = 'id,customer_name,phone,service_name,price,appointment_date,appointment_time,status,notes,created_at';
-  const cell = v => {
-    let t = String(v ?? '');
-    if (/^[=+\-@\t\r]/.test(t) && !/^\+?\d+$/.test(t)) t = "'" + t; // stop spreadsheets running typed-in formulas
-    return `"${t.replace(/"/g, '""')}"`;
-  };
+  const cell = csvCell;
   const lines = r.rows.map(b => [b.id, b.customer_name, b.phone, b.service_name, b.price, b.appointment_date, String(b.appointment_time).slice(0, 5), b.status, b.notes, localStamp(b.created_at)].map(cell).join(','));
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="bookings.csv"');
@@ -1947,6 +1961,7 @@ app.post('/api/admin/staff/demote', requireAdmin, asyncRoute(async (req, res) =>
     const admins = await pool.query(`SELECT COUNT(*)::int AS c FROM users WHERE role='admin'`);
     if (admins.rows[0].c <= 1) return res.status(400).json({ error: 'Keep at least one admin.' });
   }
+  await books.beforeLeaving(id);
   const r = await pool.query(
     `UPDATE users SET role='client', staff_categories='', staff_services='', duty_since=NULL, updated_at=NOW() WHERE id=$1 AND role IN ('admin','staff','reception')
      RETURNING id,email,role`,
@@ -2007,7 +2022,7 @@ async function queueRows(q = pool) {
   const now = salonNow();
   now.midnight = Date.now() - now.mins * 60000 - (Date.now() % 60000);
   const r = await q.query(`SELECT b.id, b.user_id, b.customer_name, b.phone, b.service_id, b.service_name, b.duration, b.appointment_date, b.appointment_time, b.status, b.notes, b.worker_id, b.worker_asked,
-      b.walk_in, b.queue_state, b.queue_key, b.queue_told, b.arrived_at, b.served_at, b.finished_at, w.full_name AS worker_name
+      b.walk_in, b.queue_state, b.queue_key, b.queue_told, b.arrived_at, b.served_at, b.finished_at, b.price, ${books.PAID} AS paid, w.full_name AS worker_name
     FROM bookings b LEFT JOIN users w ON w.id=b.worker_id
     WHERE (b.appointment_date=$1 AND (b.status='Confirmed' OR b.status='Requested' OR (b.status='Completed' AND b.queue_state='done')))
        OR (b.queue_state IN ('waiting','serving') AND b.status='Confirmed' AND b.arrived_at > NOW() - INTERVAL '16 hours')
@@ -2092,6 +2107,8 @@ async function queueStep(b, step, body) {
   if (step === 'finish') {
     if (b.queue_state !== 'serving') return { error: 'This person is not being served.' };
     const n = await set("queue_state='done', status='Completed', finished_at=NOW()");
+    await books.completed(n.id);
+    if (body.worker_did) push(await deskIds(), { title: 'Please take the payment', body: `${n.customer_name}: ${n.service_name} is finished`, tab: 'queue' });
     await tellStatus(n);
     return n;
   }
@@ -2142,7 +2159,7 @@ app.patch('/api/my/work/:id', requireAuth, asyncRoute(async (req, res) => {
   const f = await pool.query('SELECT * FROM bookings WHERE id=$1 AND worker_id=$2', [cleanText(req.params.id, 30), req.user.id]);
   if (req.user.role === 'client' || !f.rowCount) return res.status(404).json({ error: 'This work is not yours any more.' });
   if (!['serve', 'finish'].includes(step)) return res.status(400).json({ error: 'Unknown step.' });
-  const out = await queueStep(f.rows[0], step, { by: req.user.id });
+  const out = await queueStep(f.rows[0], step, { by: req.user.id, worker_did: true });
   if (out.error) return res.status(409).json({ error: out.error });
   tellNext();
   res.json({ ok: true });
@@ -2238,6 +2255,6 @@ app.use((err, req, res, next) => {
 });
 
 initDb()
-  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`Pinnacle BeautyParlour v5 listening on ${PORT}`)))
+  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`Pinnacle BeautyParlour v6 listening on ${PORT}`)))
   .then(() => { const run = () => sendReminders().catch(e => console.error('Reminders:', e.message)); setTimeout(run, 5000); setInterval(run, 5 * 60 * 1000).unref(); })
   .catch(err => { console.error('Startup failed:', err); process.exit(1); });

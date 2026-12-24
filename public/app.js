@@ -43,7 +43,7 @@ function feedback(el, msg, isError = false) {
 }
 
 function money(n) {
-  return `${config.currency || 'KSh'} ${Number(n).toLocaleString('en-KE')}`;
+  return `${Number(n) < 0 ? '- ' : ''}${config.currency || 'KSh'} ${Math.abs(Number(n)).toLocaleString('en-KE')}`;
 }
 
 function niceDate(d) {

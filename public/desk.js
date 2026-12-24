@@ -38,7 +38,7 @@ async function renderQueue(host) {
       ${part('Waiting', q.waiting, 'Nobody is waiting.', (b, i) => line(b, i + 1, step('serve', 'Serve now') + moreMenu(b.customer_name, [i > 0 && item('up', 'Move up'), i < q.waiting.length - 1 && item('down', 'Move down'), ...contact(b), !b.walk_in && item('back', 'Not here yet'), item('left', 'Left without service', true)]), `${kind(b)}${withWho(b)}. Waiting ${agoText(b.arrived_at)}`))}
       ${part('Being served', q.serving, 'Nobody is being served now.', b => line(b, '', step('finish', 'Finished') + moreMenu(b.customer_name, [item('back', 'Back to waiting'), ...contact(b)]), `${b.worker_name ? `With ${esc(b.worker_name)}` : 'No worker chosen'}. Started ${agoText(b.served_at)} ago`.replace('just now ago', 'just now')))}
       ${part('Booked today, not here yet', q.expected, 'No more bookings today.', b => line(b, '', step('arrive', 'Arrived', 'btn-soft') + moreMenu(b.customer_name, [...contact(b), hhmm(b.appointment_time) <= clockNow(q.mins) && item('missed', 'Did not come', true)]), `${b.status === 'Requested' ? 'Not confirmed yet' : 'Confirmed'}${withWho(b)}`))}
-      ${part('Finished today', q.done, 'Nobody yet.', b => line(b, '', '', `${b.worker_name ? `By ${esc(b.worker_name)}, f` : 'F'}inished at ${clockTime(b.finished_at)}`))}
+      ${part('Finished today', q.done, 'Nobody yet.', b => line(b, '', b.price > b.paid ? '<button type="button" class="btn btn-main" data-topay>Take payment</button>' : '', `${b.worker_name ? `By ${esc(b.worker_name)}, f` : 'F'}inished at ${clockTime(b.finished_at)}. ${b.price > b.paid ? `Left to pay: ${money(b.price - b.paid)}` : 'Paid'}`))}
     </div><section class="card"><h2>Workers</h2>${q.team.length ? q.team.map(w => `<div class="duty">${avatarHtml(w.name, w.avatarUrl, 40)}<span class="bk-main"><strong>${esc(w.name)}</strong><span>${w.with.length ? `Serving ${esc(w.with.join(', '))}` : w.onDuty ? 'At work, free' : 'Not at work'}</span></span><button type="button" class="switch" role="switch" aria-checked="${w.onDuty}" aria-label="${esc(w.name)} is at work" data-duty="${esc(w.id)}"><i></i></button></div>`).join('') : `<p class="quiet">No workers yet.${user.role === 'admin' ? ' Add them under Staff.' : ''}</p>`}</section></div>`;
   };
   const load = async () => {
@@ -68,8 +68,11 @@ async function renderQueue(host) {
       toast({ serve: `${n} is being served`, arrive: `${n} is in the queue`, finish: `${n} is finished`, left: `${n} was taken out of the queue`, missed: `${n} did not come` }[s] || 'Changed');
     } catch (e) { toast(e.message); }
     await load().catch(() => {});
+    if (s === 'finish' && b.price > b.paid) { const n = q.done.find(x => x.id === b.id); if (n) paySheet(n, load); }
   };
   host.addEventListener('click', async e => {
+    const tp = e.target.closest('[data-topay]');
+    if (tp) return paySheet(q.done.find(x => x.id === tp.closest('[data-id]').dataset.id), load);
     const st = e.target.closest('[data-step]'), du = e.target.closest('[data-duty]');
     if (du) {
       const w = q.team.find(x => x.id === du.dataset.duty);
@@ -130,7 +133,8 @@ async function renderWork(host) {
       + part('Finished today', w.done.map(b => row(b, '', 'Done')));
     host.innerHTML = `<header class="hello"><div><h1>${greeting()}${user.fullName ? ', ' + esc(firstName(user.fullName)) : ''}</h1><p>${w.onDuty ? 'You are at work' : 'You are not at work'}</p></div></header>
       <button type="button" class="btn big ${w.onDuty ? 'btn-line' : 'btn-main'}" data-on="${!w.onDuty}">${w.onDuty ? 'I have left' : 'I am here'}</button>
-      <div class="alert-slot"></div>${now || '<div class="empty">No work given to you yet. It shows here when the salon gives you a client.</div>'}`;
+      <div class="alert-slot"></div>${now || '<div class="empty">No work given to you yet. It shows here when the salon gives you a client.</div>'}<div id="earnSlot"></div>`;
+    earnCard(host.querySelector('#earnSlot')).catch(() => {});
     alertCard(host.querySelector('.alert-slot'), 'Know when a client is waiting for you, even when the app is closed.');
   };
   await load();
