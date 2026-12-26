@@ -14,7 +14,7 @@ async function renderShop(host) {
   const show = async k => {
     shopView = k;
     $$('#shChips [data-sv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.sv === k));
-    const box = document.createElement('div'); box.className = 'shv'; box.innerHTML = '<div class="loading">Loading</div>';
+    const box = document.createElement('div'); box.className = 'shv'; box.innerHTML = LOADING;
     host.querySelector('.shv').replaceWith(box); $('#dashTools').innerHTML = '';
     try { await views[k][1](box, owner); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   };
@@ -25,18 +25,22 @@ async function renderShop(host) {
 const stateText = i => i.state === 'out' ? '<b class="tagx bad">Out of stock</b>' : i.state === 'low' ? `<b class="tagx warn">Only ${i.left} left</b>` : `<b class="tagx">${i.left} left</b>`;
 const expiryText = i => [i.nextExpiry && `<span class="${i.soon ? 'same' : ''}">${i.soon ? 'Expires soon' : 'Expires'}: ${shopDay(i.nextExpiry)}</span>`, i.expired && `<span class="same">${pcs(i.expired)} expired, do not sell</span>`].filter(Boolean).join('');
 
+let shopGroup = '';
 async function shopItems(box, owner) {
   let d = await api('/api/desk/shop');
   if (can('items')) $('#dashTools').innerHTML = '<button type="button" class="btn btn-main" id="shAdd">Add a new item</button>';
   const sets = { all: ['All', () => true], out: ['Out of stock', i => i.state === 'out'], low: ['Low', i => i.state === 'low'], exp: ['Expiring', i => i.soon || i.expired] };
   if (!sets[shopFilter]) shopFilter = 'all';
   box.innerHTML = `<div class="tools"><label class="find">${ic('search', 19)}<input id="shFind" type="search" placeholder="Search a name, a group or the sticker number" aria-label="Search items"></label><button type="button" class="btn btn-soft" id="shScan">${ic('scan', 20)}Scan</button></div><div class="chips" id="shSets"></div><div id="shList"></div>`;
+  const rowsOf = (list, g) => list.filter(i => i.group === g).map(i => `<article class="bk shop-it" data-id="${esc(i.id)}"><div class="bk-main"><strong>${esc(i.full)}</strong>${i.code ? `<span>Sticker number ${esc(i.code)}</span>` : ''}${expiryText(i)}</div>
+        <div class="shop-num"><strong>${money(i.price)}</strong>${stateText(i)}</div><div class="bk-act"><button type="button" class="btn btn-main" data-a="sell" ${i.left ? '' : 'disabled'}>Sold</button><button type="button" class="btn btn-line" data-a="see">Stock</button></div></article>`).join('');
   const draw = () => {
     const q = $('#shFind').value.trim().toLowerCase(), list = d.items.filter(i => q ? q.split(/\s+/).every(w => `${i.full} ${i.group} ${i.code}`.toLowerCase().includes(w)) : sets[shopFilter][1](i));
+    const names = [...new Set(list.map(i => i.group))], bubbles = !q && shopFilter === 'all' && names.length > 1;
     $('#shSets').innerHTML = Object.entries(sets).map(([k, [n, f]]) => `<button type="button" data-f="${k}" aria-pressed="${!q && k === shopFilter}">${n} <b>${d.items.filter(f).length}</b></button>`).join('');
-    $('#shList').innerHTML = !d.items.length ? `<div class="empty">${can('items') ? 'No items yet. Tap "Add a new item" to record your first stock.' : 'No items yet. The owner records them.'}</div>` : !list.length ? '<div class="empty">Nothing matches.</div>'
-      : [...new Set(list.map(i => i.group))].map(g => `<section class="card rows"><h2>${esc(g)}</h2>${list.filter(i => i.group === g).map(i => `<article class="bk shop-it" data-id="${esc(i.id)}"><div class="bk-main"><strong>${esc(i.full)}</strong>${i.code ? `<span>Sticker number ${esc(i.code)}</span>` : ''}${expiryText(i)}</div>
-        <div class="shop-num"><strong>${money(i.price)}</strong>${stateText(i)}</div><div class="bk-act"><button type="button" class="btn btn-main" data-a="sell" ${i.left ? '' : 'disabled'}>Sold</button><button type="button" class="btn btn-line" data-a="see">Stock</button></div></article>`).join('')}</section>`).join('');
+    $('#shList').innerHTML = !d.items.length ? `<div class="empty">${can('items') ? 'No items yet. Tap "Add a new item" to record your first stock.' : 'No items yet. The owner records them.'}</div>` : !list.length ? emptyBox('search', 'Nothing here', 'No item matches this.')
+      : bubbles ? '' : names.map(g => `<section class="card rows"><h2>${esc(g)}</h2>${rowsOf(list, g)}</section>`).join('');
+    if (bubbles) bubbleGrid($('#shList'), names.map(name => ({ name, icon: shopIcon(name) })), { open: shopGroup, label: 'Groups of items', onOpen: g => { shopGroup = g; }, html: g => `<div class="card rows">${rowsOf(list, g)}</div>` });
   };
   const load = async () => { d = await api('/api/desk/shop'); if (box.isConnected) draw(); };
   draw();
@@ -150,6 +154,7 @@ function itemForm(d, i, done, code = '') {
   onSave(f, async key => {
     const body = { key, name: f.name.value, group: f.group.value, size: f.size.value, price: Number(f.price.value), code: f.code.value, low: Number(f.low.value), ...(i ? {} : stockBody(f)) };
     await send('/api/admin/shop/items' + (i ? '/' + encodeURIComponent(i.id) : ''), body, i ? 'PATCH' : 'POST');
+    shopGroup = body.group.trim(); // its bubble opens, so the item is seen at once
     closeSheet(); toast(i ? 'Saved' : `${body.name} recorded`); done();
     if (again) itemForm(await api('/api/desk/shop'), null, done);
   });

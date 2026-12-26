@@ -108,7 +108,8 @@ function categoryIcon(cat) {
   if (/facial|skin/.test(c)) return 'face';
   if (/spa|body|massage|wax/.test(c)) return 'drop';
   if (/colou?r|makeup/.test(c)) return 'brush';
-  if (/men|groom|barber|cut|styl/.test(c)) return 'scissors';
+  if (/treat/.test(c)) return 'petal';
+  if (/\bmen|groom|barber|cut|styl/.test(c)) return 'scissors';
   if (/package|occasion|bridal/.test(c)) return 'gift';
   if (/child|kid/.test(c)) return 'person';
   if (/consult/.test(c)) return 'chat';

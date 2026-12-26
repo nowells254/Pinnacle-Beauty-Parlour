@@ -129,7 +129,7 @@ async function renderMoney(host) {
   const show = async k => {
     moneyView = k;
     $$('#mvChips [data-mv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.mv === k));
-    const box = document.createElement('div'); box.className = 'mv'; box.innerHTML = '<div class="loading">Loading</div>';
+    const box = document.createElement('div'); box.className = 'mv'; box.innerHTML = LOADING;
     host.querySelector('.mv').replaceWith(box); $('#dashTools').innerHTML = '';
     try { await views[k][1](box); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   };
@@ -200,7 +200,7 @@ async function viewPayments(box) {
     const c = d.cash;
     const item = (t, s, act) => `<article class="bk pay-row"><div class="bk-main"><strong>${t}</strong>${s}</div><div class="bk-act">${act}</div></article>`;
     box.innerHTML = `<div class="two"><div class="stack">
-      <section class="card rows z-special tint"><h2>Payments to check <b class="count">${d.waiting.length}</b></h2>${d.waiting.map(p => item(`${esc(p.customer_name)}, ${money(p.amount)}`, `<span>${esc(p.service_name)}, ${esc(p.way)}</span><span>Code <b class="mono">${esc(p.code)}</b>, sent ${esc(dayWord(p.day))}</span>`, `<button type="button" class="btn btn-main" data-ok="${esc(p.id)}">Received</button><button type="button" class="btn btn-line" data-no="${esc(p.id)}">Not received</button>`)).join('') || '<p class="quiet">Nothing to check. When a client pays from the app, compare the code with your M-Pesa messages here.</p>'}</section>
+      <section class="card rows ${d.waiting.length ? 'z-special tint' : ''}"><h2>Payments to check <b class="count">${d.waiting.length}</b></h2>${d.waiting.map(p => item(`${esc(p.customer_name)}, ${money(p.amount)}`, `<span>${esc(p.service_name)}, ${esc(p.way)}</span><span>Code <b class="mono">${esc(p.code)}</b>, sent ${esc(dayWord(p.day))}</span>`, `<button type="button" class="btn btn-main" data-ok="${esc(p.id)}">Received</button><button type="button" class="btn btn-line" data-no="${esc(p.id)}">Not received</button>`)).join('') || '<p class="quiet">Nothing to check. When a client pays from the app, compare the code with your M-Pesa messages here.</p>'}</section>
       ${d.due.length ? `<section class="card rows"><h2>Being served, not paid yet <b class="count">${d.due.length}</b></h2>${d.due.map(b => item(esc(b.customer_name), `<span>${esc(b.service_name)}${b.worker_name ? `, with ${esc(b.worker_name)}` : ''}${b.work_done_at ? '. Work done' : ''}</span><span>To pay: <b>${money(b.price - b.paid)}</b></span>`, b.sent ? '<span class="quiet">Check the code above</span>' : `<button type="button" class="btn btn-main" data-pay="${esc(b.id)}">Confirm payment</button>`)).join('')}</section>` : ''}
       <section class="card rows"><h2>Finished, not fully paid <b class="count">${d.owed.length}</b></h2>${d.owed.map(b => item(esc(b.customer_name), `<span>${esc(b.service_name)}, ${esc(dayWord(b.day))}</span><span>Left to pay: <b>${money(b.price - b.paid)}</b></span>`, `<button type="button" class="btn btn-main" data-pay="${esc(b.id)}">Confirm payment</button>`)).join('') || '<p class="quiet">Everybody has paid.</p>'}</section>
       ${owner && d.lost.length ? `<section class="card rows"><h2>Paid, but the visit did not happen</h2>${d.lost.map(b => item(`${esc(b.customer_name)}, ${money(b.paid)}`, `<span>${esc(b.service_name)}, ${b.status === 'Missed' ? 'did not come' : 'cancelled'}</span>`, `<button type="button" class="btn btn-soft" data-keep="${esc(b.id)}">Keep it</button><button type="button" class="btn btn-line" data-back="${esc(b.id)}">Give back</button>`)).join('')}</section>` : ''}
@@ -322,7 +322,9 @@ async function viewWays(box) {
 async function moneyCard(slot) {
   const t = await api('/api/admin/money/today');
   if (!slot.isConnected) return;
-  slot.innerHTML = `<section class="card"><h2>Money today</h2><dl class="sums"><div><dt>Money in</dt><dd>${money(t.in)}</dd></div>${t.owed ? `<div><dt>Finished, not paid yet</dt><dd>${money(t.owed)}</dd></div>` : ''}${t.waiting ? `<div><dt>Payments to check</dt><dd>${t.waiting}</dd></div>` : ''}</dl>${t.ready ? `<p class="same">${esc(t.ready)} is ready to close.</p>` : ''}<button type="button" class="btn btn-soft" data-goto="money">Open Money</button></section>`;
+  const big = $('#moneyTile strong');
+  if (big) big.textContent = money(t.in);
+  if (t.owed || t.waiting || t.ready) slot.innerHTML = `<section class="card"><h2>Money to look at</h2><dl class="sums">${t.owed ? `<div><dt>Finished, not paid yet</dt><dd>${money(t.owed)}</dd></div>` : ''}${t.waiting ? `<div><dt>Payments to check</dt><dd>${t.waiting}</dd></div>` : ''}</dl>${t.ready ? `<p class="same">${esc(t.ready)} is ready to close.</p>` : ''}<button type="button" class="btn btn-soft" data-goto="money">Open Money</button></section>`;
 }
 async function earnCard(slot) {
   const e = await api('/api/my/earnings');

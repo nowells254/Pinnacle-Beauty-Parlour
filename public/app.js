@@ -560,15 +560,12 @@ function bindGalleryCardActions(root) {
     btn.addEventListener('click', async e => {
       e.preventDefault();
       e.stopPropagation();
+      const n = btn.querySelector('.like-n'), was = Number(n?.textContent) || 0, had = btn.classList.contains('liked');
+      if (!had) { btn.classList.add('liked'); if (n) n.textContent = was + 1; }
       try {
-        const d = await api(`/api/gallery/${encodeURIComponent(btn.dataset.id)}/like`, {
-          method: 'POST',
-          body: JSON.stringify({ visitorKey: visitorKey() })
-        });
-        const n = btn.querySelector('.like-n');
+        const d = await api(`/api/gallery/${encodeURIComponent(btn.dataset.id)}/like`, { method: 'POST', body: JSON.stringify({ visitorKey: visitorKey() }) });
         if (n) n.textContent = d.likes;
-        btn.classList.add('liked');
-      } catch (err) { toast(err.message); }
+      } catch (err) { if (!had) btn.classList.remove('liked'); if (n) n.textContent = was; toast(err.message); }
     });
   });
   root.querySelectorAll('.gal-comment-btn').forEach(btn => {

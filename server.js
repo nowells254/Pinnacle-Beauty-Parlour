@@ -882,7 +882,7 @@ const shop = require('./shop')(app, books.tools);
 const care = require('./care')(app, { tools: books.tools, need, unless, allowed, blocked, asyncRoute, uploadMiddleware, normPhone, tellClient, workersFor, crypto, isDesk });
 const copyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 80 * 1024 * 1024 } }).single('file');
 const backups = require('./backup')(app, {
-  pool, requireAdmin, asyncRoute, cleanText, salonNow, makeId, appSecret, saveSecret, version: '7.0.1',
+  pool, requireAdmin, asyncRoute, cleanText, salonNow, makeId, appSecret, saveSecret, version: '7.1',
   uploadCopy: (req, res, next) => copyUpload(req, res, err => err ? res.status(400).json({ error: 'This file could not be read. A backup is smaller than 80 MB.' }) : next()),
   checkPassword: async (id, word) => { const u = await pool.query('SELECT password_hash FROM users WHERE id=$1', [id]); return !!u.rowCount && typeof word === 'string' && bcrypt.compare(word, u.rows[0].password_hash); },
   salonName: async () => (await pool.query("SELECT value FROM salon_settings WHERE key='salon_name'")).rows[0]?.value || salon.name,
@@ -892,7 +892,25 @@ perms.routes(app, { pool, requireAdmin, asyncRoute, cleanText });
 
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '7.0.1' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '7.1' });
+}));
+
+// A photo for each group of services, shown in its bubble
+const groupPhotos = async () => Object.fromEntries((await pool.query("SELECT key, updated_at FROM brand_files WHERE key LIKE 'group:%'")).rows.map(x => [x.key.slice(6), `/api/group-photo?name=${encodeURIComponent(x.key.slice(6))}&v=${new Date(x.updated_at).getTime()}`]));
+app.get('/api/group-photo', asyncRoute(async (req, res) => {
+  const r = await pool.query('SELECT data, mime FROM brand_files WHERE key=$1', ['group:' + cleanText(req.query.name, 60).toLowerCase()]);
+  if (!r.rowCount) return res.status(404).end();
+  res.set({ 'Content-Type': r.rows[0].mime, 'Cache-Control': 'public, max-age=2592000', 'X-Content-Type-Options': 'nosniff' }).send(r.rows[0].data);
+}));
+app.post('/api/admin/group-photo', need('pictures'), uploadMiddleware, asyncRoute(async (req, res) => {
+  const name = cleanText(req.body.name, 60), key = 'group:' + name.toLowerCase();
+  if (!(await pool.query('SELECT 1 FROM services WHERE LOWER(category)=LOWER($1)', [name])).rowCount) return res.status(404).json({ error: 'This group was not found.' });
+  if (!req.file) await pool.query('DELETE FROM brand_files WHERE key=$1', [key]);
+  else {
+    if (!/^image\/(jpeg|png|webp)$/.test(req.file.mimetype) || req.file.size > 1024 * 1024) return res.status(400).json({ error: 'Choose another photo.' });
+    await pool.query('INSERT INTO brand_files(key,mime,data) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET mime=EXCLUDED.mime, data=EXCLUDED.data, updated_at=NOW()', [key, req.file.mimetype, req.file.buffer]);
+  }
+  res.json({ ok: true, groupPhotos: await groupPhotos() });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
@@ -904,6 +922,7 @@ app.get('/api/config', asyncRoute(async (req, res) => {
     pushKey: pushKeys.publicKey,
     closedDates: off.rows.map(x => x.day),
     friends: (await care.plan()).friend.on,
+    groupPhotos: await groupPhotos(),
     name: s.salon_name || salon.name,
     currency: s.currency || salon.currency,
     timeZone: s.timeZone || salon.timeZone,
@@ -1224,7 +1243,7 @@ app.get('/api/availability/days', requireAuth, asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/my/bookings', requireAuth, asyncRoute(async (req, res) => {
-  const r = await pool.query(`SELECT b.id,b.service_name,b.price,b.full_price,b.reward_off,b.duration,b.appointment_date,b.appointment_time,b.status,b.notes,b.created_at,b.queue_state,b.walk_in,w.full_name AS worker_name, COALESCE(b.finished_at >= $2::timestamptz, FALSE) AS counted
+  const r = await pool.query(`SELECT b.id,b.service_id,b.service_name,b.price,b.full_price,b.reward_off,b.duration,b.appointment_date,b.appointment_time,b.status,b.notes,b.created_at,b.queue_state,b.walk_in,w.full_name AS worker_name, COALESCE(b.finished_at >= $2::timestamptz, FALSE) AS counted
     FROM bookings b LEFT JOIN users w ON w.id=b.worker_id WHERE b.user_id=$1 ORDER BY b.appointment_date DESC, b.appointment_time DESC`, [req.user.id, await books.startOf()]);
   const pays = await books.mineOf(req.user.id);
   res.json(r.rows.map(b => { const mine = pays.filter(p => p.booking_id === b.id); return { ...b, payments: mine, paid: mine.filter(p => p.status === 'ok').reduce((n, p) => n + p.amount, 0) }; }));

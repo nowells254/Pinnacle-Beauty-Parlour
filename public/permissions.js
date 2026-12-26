@@ -44,7 +44,7 @@ async function renderSettings(host) {
     if (settingsView === 'business' && k !== 'business') applyTheme(config);
     settingsView = k;
     host.querySelectorAll('[data-st]').forEach(b => b.setAttribute('aria-pressed', b.dataset.st === k));
-    const box = document.createElement('div'); box.className = 'st'; box.innerHTML = '<div class="loading">Loading</div>';
+    const box = document.createElement('div'); box.className = 'st'; box.innerHTML = LOADING;
     host.querySelector('.st').replaceWith(box);
     try { await parts[k][1](box); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   };

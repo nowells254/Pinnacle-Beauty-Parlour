@@ -34,7 +34,7 @@ const cardBody = f => ({ allergies: f.allergies.value, hair: f.hair.value, skin:
 
 // ---- The card, for the team ----
 async function cardSheet(who) {
-  const box = openSheet('Client card', '<div class="loading">Loading</div>'), body = x => JSON.stringify({ ...Object.fromEntries(new URLSearchParams(who)), ...x });
+  const box = openSheet('Client card', LOADING), body = x => JSON.stringify({ ...Object.fromEntries(new URLSearchParams(who)), ...x });
   let c;
   const load = async () => {
     c = await api('/api/cards?' + who);
@@ -102,7 +102,7 @@ async function renderClients(host) {
   const show = async k => {
     clientView = k;
     host.querySelectorAll('[data-cv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.cv === k));
-    const box = document.createElement('div'); box.className = 'st'; box.innerHTML = '<div class="loading">Loading</div>';
+    const box = document.createElement('div'); box.className = 'st'; box.innerHTML = LOADING;
     host.querySelector('.st').replaceWith(box);
     try { await views[k][1](box); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   };
