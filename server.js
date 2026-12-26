@@ -882,7 +882,7 @@ const shop = require('./shop')(app, books.tools);
 const care = require('./care')(app, { tools: books.tools, need, unless, allowed, blocked, asyncRoute, uploadMiddleware, normPhone, tellClient, workersFor, crypto, isDesk });
 const copyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 80 * 1024 * 1024 } }).single('file');
 const backups = require('./backup')(app, {
-  pool, requireAdmin, asyncRoute, cleanText, salonNow, makeId, appSecret, saveSecret, version: '7.0',
+  pool, requireAdmin, asyncRoute, cleanText, salonNow, makeId, appSecret, saveSecret, version: '7.0.1',
   uploadCopy: (req, res, next) => copyUpload(req, res, err => err ? res.status(400).json({ error: 'This file could not be read. A backup is smaller than 80 MB.' }) : next()),
   checkPassword: async (id, word) => { const u = await pool.query('SELECT password_hash FROM users WHERE id=$1', [id]); return !!u.rowCount && typeof word === 'string' && bcrypt.compare(word, u.rows[0].password_hash); },
   salonName: async () => (await pool.query("SELECT value FROM salon_settings WHERE key='salon_name'")).rows[0]?.value || salon.name,
@@ -892,7 +892,7 @@ perms.routes(app, { pool, requireAdmin, asyncRoute, cleanText });
 
 app.get('/health', asyncRoute(async (req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '7.0' });
+  res.json({ ok: true, service: 'Pinnacle BeautyParlour', database: 'connected', version: '7.0.1' });
 }));
 
 app.get('/api/config', asyncRoute(async (req, res) => {
